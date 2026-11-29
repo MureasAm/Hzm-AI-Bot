@@ -809,9 +809,8 @@ def build_message_list(user_msg: str, fused_items: list,
             trace.setdefault("values", {})["events"] = event_context[:300]
 
     # 连续索要（客观事实，不含指令）：她需要知道"这已经是第几次了"。
-    # 为什么必须有（2026-10-04 从真实记录发现）：上下文只带最近 10 条，
-    # 跨轮的连续索要她完全看不见 → 每轮都当成"第一次被要" → 换着理由挡 5 轮后突然松口，
-    # 松口之后又失去"我从没答应过"的立场（3076669330 要"宝宝"/要语音两段都是这样）。
+    # 短期历史只保留最近几轮。重复请求跨出窗口后仍需提供累计次数，
+    # 避免每轮都被当成第一次。
     # ⚠️ 这里**只给事实**（第几轮、之前在要什么），**不给"该不该答应"**——
     #    "怎么应对"是 behaviors 的事；而且实测"管怎么用"的说明无效、事实类信息有效。
     if same_request and int(same_request.get("count") or 1) >= 2:
@@ -1925,8 +1924,7 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     if _pn and _pc >= 0.6 and _pa in ("tease", "anticipation", "roleplay", "other") \
             and not (is_group and not group_addressed):
         # ⚠️ 群聊未点名时**禁用语用注释**：probe 容易把群友之间的「你/她/这事」
-        #    误判成在说灰泽满（2026-10-31 967761489 22:36 实锤：
-        #    「还关门/有什么我们不能听的吗」被注成「调侃灰泽满背着大家做什么」）。
+        #    误判成在说灰泽满，因此只在明确点名时使用语用注释。
         pragmatic_hint = ((f"场景：{_sc}。" if _sc else "")
                           + _pn
                           + (f"（更自然的反应：{_st}）" if _st else ""))
