@@ -1,7 +1,7 @@
 """语音回复：GPT-SoVITS 合成 → QQ 语音消息（服务地址/参考音频/长度闸门见 constants.py 的
 SOVITS_URL / SOVITS_REF_DIR / VOICE_MIN_LEN；总开关是 .env 的 VOICE_ENABLED）。
 
-原则：成句(≥30字)回复朗读成语音条；短敷衍词/含内心戏括号 → 打字文字（互斥，不双发）。
+原则：成句(≥30字)回复朗读成语音条；短敷衍词、内心戏括号、英文字母走文字。
 灰泽满实际回复多为 15~45 字一句（样本最长 60），语音覆盖"完整成句"档，朗读模型擅成句。
 语音在回复路径里优先尝试，**超预算就放弃**（`_TTS_BUDGET_SEC`），失败自动回退文字分段
 ——绝不影响收到回复，也绝不让她卡在 TTS 上不说话。
@@ -30,6 +30,7 @@ from .config import get_flag, get_voice_enabled
 
 # 不可语音化的"内心戏/动作"括号（TTS 表达不了 → 这些回复走文字）
 _INNER_VOICE_PARENS = ("小声", "心虚", "捂脸", "揉眼睛", "叹气", "皱眉", "低头", "脸红")
+_LATIN_RE = re.compile(r"[A-Za-zＡ-Ｚａ-ｚ]")
 
 # 短寒暄/高情绪词（晚安/早安/辛苦啦…）：命中可突破 VOICE_MIN_LEN 下限也朗读语音。
 # 纯数据可随意增删——想让她"说出口"的短句就加这（如"晚安""好想你""记得想我"）。
@@ -37,7 +38,7 @@ _INNER_VOICE_PARENS = ("小声", "心虚", "捂脸", "揉眼睛", "叹气", "皱
 _GREETING_PHRASES = (
     # 问候
     "晚安", "早安", "早上好", "中午好", "下午好", "晚上好",
-    "你好", "你好呀", "你好啊", "嗨", "hi", "hello", "欢迎",
+    "你好", "你好呀", "你好啊", "嗨", "欢迎",
     # 道别
     "拜拜", "再见", "明天见", "下次见", "先睡啦", "先去忙啦",
     # 高情绪应答/关切
@@ -64,7 +65,7 @@ def should_voice(reply: str, min_len: int = VOICE_MIN_LEN,
     """判断这条回复是否适合朗读成语音条。
 
     长度/寒暄判断用**实际会读出来的文本**（_tts_text 剥括号后）——避免"原文带括号尾巴够 20 字、
-    读出来只剩短句"的误触发。内心戏括号/数字/链接铁则仍针对原文（括号是文字专属表达）。
+    读出来只剩短句"的误触发。内心戏括号、数字、链接和英文字母按原文判断。
     语音 = 剥括号后成句(≥min_len) 或 短寒暄命中；短敷衍词("在呢")/含内心戏括号/链接仍打字。
 
     `force=True`：用户**点名要了语音**（消息里带"语音"，见 `voice_requested`）→
@@ -72,7 +73,7 @@ def should_voice(reply: str, min_len: int = VOICE_MIN_LEN,
     超长（>max_len）也仍走文字——这两类是"读出来就没意义/发不出去"，
     不是风格偏好（用户 2026-10-05 要的是"她肯开口"，不是"什么都念"）。
     """
-    if not reply:
+    if not reply or _LATIN_RE.search(reply):
         return False
     # 内容铁则（看原文）：内心戏括号 TTS 表达不了 → 文字；数字/链接语音没法回看 → 文字
     if any(p in reply for p in _INNER_VOICE_PARENS):
@@ -180,28 +181,17 @@ def numbers_to_chinese(text: str) -> str:
     return t
 
 
-# 主动发言里可以保留的常见英文/字母词（TTS 能念或她常这么说）。
-# 其它较长的拉丁串（人名/模型名/网址残留）→ 退回文字，别让 TTS 逐字母乱念。
-_TTS_LATIN_OK = {"b", "up", "mua", "hzm", "ok", "qq", "v", "ai"}
-
-
 def prepare_proactive_tts(text: str) -> tuple[str, str]:
     """主动发言强制走语音前的预处理；返回 (可读文本, 不能读的原因)。
 
-    - 链接/邮箱直接删；
-    - 数字转中文；
-    - hzm 等常见词保留，其它长拉丁串 → 返回空串，由调用方改发文字。
+    英文字母在清洗前判断，由调用方保留原文发送。可朗读的数字转成中文。
     """
     t = (text or "").strip()
     if not t:
         return "", "empty"
-    t = re.sub(r"https?://\S+|www\.\S+|\S+@\S+\.\S+", "", t)
-    if not t.strip():
-        return "", "empty"
+    if latin := _LATIN_RE.search(t):
+        return "", f"latin:{latin.group()}"
     t = numbers_to_chinese(t)
-    bad = [x for x in re.findall(r"[A-Za-z]+", t) if x.lower() not in _TTS_LATIN_OK]
-    if bad:
-        return "", f"latin:{bad[0]}"
     if re.search(r"\d", t):
         return "", "digit_left"
     cleaned = _tts_text(t)
@@ -483,7 +473,6 @@ _MIN_TOTAL_SEC = 5.0      # 短句只查"总长不超过这个绝对上限"，�
 _CHECK_MIN_CHARS = 8      # 短于这么多字不查"读完整"（"晚安"本来就短）
 
 _CJK_RE = re.compile(r"[一-鿿]")
-_LATIN_RE = re.compile(r"[A-Za-z]")
 
 # 重试：同一句话换温度重合成。GPT-SoVITS 偶发截断/空洞，换温度能救回一部分。
 _TTS_TEMPERATURES = (0.8, 0.95, 0.85)
@@ -557,17 +546,6 @@ def _quality_score(sec: float, total: float, expect: float) -> float:
     return sec if total <= limit else sec * (limit / total)
 
 
-def _text_lang(text: str) -> str:
-    """按文本选 text_lang：**纯拉丁（英文）给 "en"，其余给 "zh"**。
-
-    原来写死 "zh"（2026-10-11 修）：中文前端虽然能念夹带的英文词，但整句英文
-    交给它会失真。参考音频是中文的，prompt_lang 保持 "zh" 不变（跨语言合成是支持的）。
-    """
-    if _CJK_RE.search(text):
-        return "zh"
-    return "en" if _LATIN_RE.search(text) else "zh"
-
-
 async def _synthesize(reply_text: str, deadline: float | None = None) -> str | None:
     """GPT-SoVITS 合成 → wav 路径（带缓存）。未启用 / 失败 / 超预算返回 None。
 
@@ -588,7 +566,8 @@ async def _synthesize(reply_text: str, deadline: float | None = None) -> str | N
     check_opening_interjection = use_turbo and bool(re.match(r"^\s*[诶欸][，,]\s*[一-鿿]", reply_text))
     cache_key = f"opening-interjection\0{text}" if check_opening_interjection else text
     h = hashlib.md5(cache_key.encode("utf-8")).hexdigest()
-    cache_dir = VOICE_CACHE_DIR / "v5-turbo" if use_turbo else VOICE_CACHE_DIR
+    # e10 单独保存，避免回放旧 GPT 在同一台词上生成的音频。
+    cache_dir = VOICE_CACHE_DIR / "v5-turbo" / "s1v3-e10" if use_turbo else VOICE_CACHE_DIR
     cached = cache_dir / "tail-v2" / f"{stem}_{h}.wav"
     expect = _expect_seconds(text)
     if cached.exists():
@@ -603,7 +582,6 @@ async def _synthesize(reply_text: str, deadline: float | None = None) -> str | N
     if ref_path is None:
         print(f"⚠️ 参考音频缺失: {SOVITS_REF_DIR} 下没有 .wav（放 ref_voice.wav 即可起步）")
         return None
-    text_lang = _text_lang(text)
     # Turbo 会给不足四字的起始分句补前置句号。原读法失败后，保留语气词并和下文连读。
     retry_text = re.sub(r"^([嗯恩诶欸呃唔哦啊]{1,3})[？！]+(?=[一-鿿])", r"\1", text) if use_turbo else text
     loop = asyncio.get_running_loop()
@@ -631,7 +609,7 @@ async def _synthesize(reply_text: str, deadline: float | None = None) -> str | N
             # 2026-11-01 实测：trust_env 默认 True 时请求被代理链断成
             # RemoteProtocolError（Server disconnected）；同一请求 false → 200 + wav。
             payload = {
-                "text": retry_text if attempt else text, "text_lang": text_lang,
+                "text": retry_text if attempt else text, "text_lang": "zh",
                 "ref_audio_path": str(cur_ref),
                 "prompt_text": prompt_text, "prompt_lang": "zh",
                 "top_k": 5, "top_p": 0.85, "temperature": temperature,
@@ -702,6 +680,8 @@ async def synthesize_voice(reply_text: str, deadline: float | None = None) -> st
     和 `send_voice` 拆开是为了**广播主动发言时只合成一次**：同一句话发给 300 个好友，
     没必要每个好友都进一次 TTS 锁、复检一次缓存。
     """
+    if _LATIN_RE.search(reply_text):
+        return None
     loop = asyncio.get_running_loop()
     deadline = deadline or (loop.time() + _TTS_BUDGET_SEC)
     async with _tts_lock:

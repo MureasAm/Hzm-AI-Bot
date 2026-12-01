@@ -504,7 +504,7 @@ class TestDeliverProactiveVoice:
         monkeypatch.setattr(voice, "send_voice", fake_voice)
         bot = _FakeBot()
         mode = await proactive.deliver_proactive(
-            bot, 123, "B站18:00见，mua", image_paths=["a.jpg"], voice=True)
+            bot, 123, "今晚18:00见，亲亲", image_paths=["a.jpg"], voice=True)
         assert mode == "voice"
         assert calls and calls[0][2].find("十八点") >= 0
         assert len(bot.sent) == 1
@@ -539,9 +539,9 @@ class TestDeliverProactiveVoice:
         monkeypatch.setattr(voice, "send_voice", fake_voice)
         bot = _FakeBot()
         mode = await proactive.deliver_proactive(
-            bot, 123, "VirtuaReal 18:00", voice=True)
+            bot, 123, "在QQ上看，18:00见", voice=True)
         assert mode == "text" and calls == []
-        assert bot.sent
+        assert bot.sent[0][1].extract_plain_text() == "在QQ上看，18:00见"
 
     async def test_plain_text_path(self):
         bot = _FakeBot()
@@ -666,5 +666,6 @@ class TestBroadcastProactive:
         monkeypatch.setattr(proactive, "append_bot_message", lambda *a: None)
         bot = _FakeBot()
         stats = await proactive.broadcast_proactive(
-            bot, [1, 2], "VirtuaReal 18:00", voice=True)
+            bot, [1, 2], "B站18:00见", voice=True)
         assert calls == [] and stats["text"] == 2
+        assert all(message.extract_plain_text() == "B站18:00见" for _, message in bot.sent)

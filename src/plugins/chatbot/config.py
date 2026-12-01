@@ -8,6 +8,7 @@ API 客户端工厂（_get_clients / _get_model_name）也在此，core / routin
 import contextvars
 import json
 import os
+import re
 import time
 import urllib.request
 
@@ -121,6 +122,27 @@ _CHAIN_TIMEOUT_FAILS = int(os.environ.get("LLM_CHAIN_TIMEOUT_FAILS", "2") or 2)
 _CHAIN_SHAPE_FAILS = int(os.environ.get("LLM_CHAIN_SHAPE_FAILS", "2") or 2)
 
 
+_REASONING_TAG = r"</?think(?:ing)?[ \t]*>"
+_LEADING_REASONING_TAG_RE = re.compile(_REASONING_TAG, re.IGNORECASE)
+_LEADING_REASONING_BLOCK_RE = re.compile(
+    r"<(?P<tag>think(?:ing)?)[ \t]*>"
+    rf"(?:(?!{_REASONING_TAG}).)*"
+    r"</(?P=tag)[ \t]*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def strip_reasoning_prefix(content: str) -> str:
+    """提取未引用的首部思考块之后的正文。配对不明时没有可信的正文边界。"""
+    text = content.strip()
+    while _LEADING_REASONING_TAG_RE.match(text):
+        block = _LEADING_REASONING_BLOCK_RE.match(text)
+        if not block:
+            return ""
+        text = text[block.end():].lstrip(" \t\r\n，,：:")
+    return text
+
+
 def _bad_shape_reason(resp) -> str:
     """响应形状不能用就返回一句人话原因；正常返回空串。
 
@@ -139,8 +161,9 @@ def _bad_shape_reason(resp) -> str:
     content = getattr(message, "content", None)
     if content is None:
         return "content 是 None"
-    if not str(content).strip():
-        return "正文是空的"
+    text = str(content).strip()
+    if not strip_reasoning_prefix(text):
+        return "思考标记后无可用正文" if text else "正文是空的"
     return ""
 
 
@@ -754,8 +777,10 @@ def extract_chat_content(resp) -> str:
     finish = getattr(choice, "finish_reason", "?")
     if content is None:
         raise RuntimeError(f"LLM 响应 content 为 None（finish_reason={finish}）")
-    text = content.strip()
+    text = strip_reasoning_prefix(content)
     if not text:
+        if content.strip():
+            raise RuntimeError(f"LLM 响应思考标记后无可用正文（finish_reason={finish}）")
         reasoning = getattr(getattr(choice, "message", None), "reasoning_content", None) or ""
         raise RuntimeError(
             f"LLM 响应正文为空（finish_reason={finish}，思考内容 {len(reasoning)} 字）"

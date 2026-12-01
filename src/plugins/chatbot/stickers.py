@@ -227,6 +227,10 @@ def load_stickers() -> list:
     return _stickers_cache
 
 
+def sticker_group_names() -> set[str]:
+    return {str(sticker["group"]).strip() for sticker in load_stickers() if sticker.get("group")}
+
+
 def _options_text(items: list) -> str:
     lines = []
     for s in items:

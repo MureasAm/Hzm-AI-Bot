@@ -25,6 +25,23 @@ async def test_classification_checks_authored_text_for_song_requests():
     assert '那段是真好听' in create.call_args.kwargs['messages'][0]['content'].split('【点歌判定】')[-1]
 
 
+@pytest.mark.asyncio
+async def test_song_classifier_can_resolve_an_agreement_from_the_previous_reply():
+    content = '{"behavior": null, "song_request": {"mode": "another", "title": ""}}'
+    create = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content=content), finish_reason="stop",
+    )]))
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    previous = '灰泽满：那最后再来一首。'
+
+    result = await routing.classify_l3(client, '好吧好吧', previous, [], song_text='好吧好吧')
+
+    prompt = create.call_args.kwargs['messages'][0]['content']
+    assert previous in prompt
+    assert '短答“好吧好吧”也可以是同意' in prompt
+    assert result['song_request'] == {'mode': 'another', 'title': ''}
+
+
 @pytest.mark.parametrize(("mode", "authored", "flag", "expected_file"), [
     ("full", "发《小星星》完整版", True, False),
     ("full", "发《小星星》的完整版音频文件", "true", False),
@@ -215,6 +232,64 @@ def _mock_song_turn(monkeypatch, text, catalog, song_request, reply, history=())
     monkeypatch.setattr(core.songs, 'load_songs', lambda: catalog)
     monkeypatch.setattr(core, 'get_user_history_timed', lambda _: list(history))
     return classify, generate
+
+
+@pytest.mark.parametrize('previous,mode,draft,expected_song', [
+    ('那我再来一首，这回换个简单的。',
+     'another', '听着啊。[[唱歌:1]]', True),
+    ('刚才格式不对，要我再发一段能听的录音吗？',
+     'clip', '听着啊。[[唱歌:1]]', True),
+    ('那最后再来一首。', 'another', '想了想，还是不唱了。', False),
+])
+@pytest.mark.asyncio
+async def test_short_agreement_makes_song_available_for_the_model_to_choose(
+        monkeypatch, previous, mode, draft, expected_song):
+    text = '好吧好吧'
+    catalog = {'小星星': Song('小星星', Path('clip.wav'), Path('full.wav'))}
+    classify, generate = _mock_song_turn(
+        monkeypatch, text, catalog, {'mode': mode, 'title': ''}, draft,
+        history=[f'灰泽满：{previous}'],
+    )
+    monkeypatch.setattr(core, 'get_last_turn_gap_seconds', lambda _: 60)
+
+    response = await core.handle_chat('song-test', text, defer_memory=True, song_text=text)
+
+    assert classify.call_args.kwargs['song_text'] == text
+    assert any('1 "小星星"（经典两句）' in m['content'] for m in generate.call_args.args[0])
+    if expected_song:
+        assert response.actions['song'] == song_requests.SongDelivery('小星星', 'clip', Path('clip.wav'))
+    else:
+        assert 'song' not in response.actions
+        assert response == draft
+
+
+@pytest.mark.parametrize('text,previous,age', [
+    ('好吧好吧', '那先去睡吧。', 60),
+    ('好吧好吧', '那最后再来一首。', 601),
+    ('好吧好吧\n不用了', '那最后再来一首。', 60),
+    ('好吧好吧', '[唱歌文件]好了。', 60),
+])
+def test_short_agreement_needs_a_current_offer(text, previous, age):
+    assert not song_requests.may_request_song(text, {}, previous, gap_seconds=age)
+
+
+@pytest.mark.parametrize('draft,expected,has_song', [
+    ('测试文本甲。[唱歌片段]', '刚才没发出录音。', False),
+    ('[唱歌文件]测试文本乙。', '刚才没发出录音。', False),
+    ('听着啊。[唱歌片段][[唱歌:1]]', '听着啊。', True),
+    ('「[唱歌片段]」确实是文字。', '「[唱歌片段]」确实是文字。', False),
+])
+@pytest.mark.asyncio
+async def test_main_reply_validates_a_song_action_before_using_receipt_text(
+        monkeypatch, draft, expected, has_song):
+    text = '给我唱两句'
+    catalog = {'小星星': Song('小星星', Path('clip.wav'), None)}
+    _mock_song_turn(monkeypatch, text, catalog, {'mode': 'clip', 'title': ''}, draft)
+
+    response = await core.handle_chat('song-test', text, defer_memory=True, song_text=text)
+
+    assert response == expected
+    assert ('song' in response.actions) is has_song
 
 
 @pytest.mark.parametrize('reply,expected_song', [

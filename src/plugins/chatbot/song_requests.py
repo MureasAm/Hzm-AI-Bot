@@ -15,6 +15,14 @@ _HINT = re.compile(r"唱|哼|听|歌|曲|首|完整版|再来两句|音频文件
 _FOLLOWUP = re.compile(
     r"想听|要听|要不要.{0,12}(?:唱|听|整首|完整版|换)|选哪首|(?:完整版|整首).{0,5}[？?吗么]"
 )
+_SHORT_ACCEPTANCE = re.compile(
+    r"(?:(?:好[啊呀吧的啦]?|行[啊呀吧]?|可以|嗯+|ok)[，,。！!～~\s]*){1,4}", re.I
+)
+_SINGING_OFFER = re.compile(
+    r"(?:再|最后|接着)\s*(?:来|唱|哼)\s*[一两几](?:首|句|段)"
+    r"|(?:唱|哼)(?:给你听|[一两几](?:首|句|段)|首歌)"
+    r"|(?:重发|再发|重新.{0,12}发).{0,10}(?:能听|录音|音频|语音|唱段)"
+)
 _TALKING_ABOUT_SINGING = re.compile(
     r"(?:我?(?:有点|突然|好|又)?想听(?:你|灰泽满|小满)唱歌"
     r"|(?:你|灰泽满|小满)(?:今天|刚才)?唱(?:歌|得)(?:真|太|很|好)?好听)[了啊呀诶哦呢。！!～~ ]*"
@@ -51,15 +59,19 @@ _DECLINES_FULL = re.compile(
 )
 
 
-def may_request_song(text: str, catalog: dict[str, Song], previous_reply: str) -> bool:
+def may_request_song(text: str, catalog: dict[str, Song], previous_reply: str, *,
+                     gap_seconds: float | None = None) -> bool:
     """决定是否让已有的意图分类器多看一个字段。此处不授权播放。"""
     text = text.strip()
     if not text or _TALKING_ABOUT_SINGING.fullmatch(text) or _CANCELLED.search(text):
         return False
-    return bool(
-        _HINT.search(text) or find_song(text.strip("《》"), catalog) is not None
-        or _FOLLOWUP.search(previous_reply)
-    )
+    if _HINT.search(text) or find_song(text.strip("《》"), catalog) is not None:
+        return True
+    if gap_seconds is not None and gap_seconds > OFFER_MAX_AGE:
+        return False
+    return bool(_FOLLOWUP.search(previous_reply) or (
+        _SHORT_ACCEPTANCE.fullmatch(text) and _SINGING_OFFER.search(previous_reply)
+    ))
 
 
 def find_song(title: str, catalog: dict[str, Song]) -> Song | None:

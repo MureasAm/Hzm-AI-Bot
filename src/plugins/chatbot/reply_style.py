@@ -7,6 +7,7 @@ import os
 import random
 import re
 from collections import Counter
+from collections.abc import Collection
 
 from .constants import (
     SPLIT_MIN_LEN, SPLIT_MAX_PARTS, SPLIT_MERGE_MIN_CHARS,
@@ -838,6 +839,32 @@ def template_rewrite_preserves(original: str, revised: str) -> bool:
 _ACTION_TAG_RE = re.compile(
     r"\[\[\s*(语音|表情\s*[:：]\s*([^\[\]]{1,12})|唱歌(?:\s*[:：]\s*([^\[\]\r\n]*))?)\s*\]\]"
 )
+_TRAILING_STICKER_SHORTHAND_RE = re.compile(
+    r"(?<!\[)(?:\[\[\s*(?P<bare>[^\[\]\r\n]{1,12})\s*\]\]|"
+    r"\[表情(?:包)?\s*[:：]\s*(?P<single>[^\[\]\r\n]{1,12})\s*\])"
+    r"\s*(?P<punct>[。！？!?…～~]*)\s*\Z"
+)
+_SONG_RECEIPT_LABEL = r"[ \t]*(?:唱歌片段|唱歌完整版|歌曲文件|唱歌文件)[ \t]*"
+_SONG_RECEIPT_OR_LITERAL_RE = re.compile(
+    rf"{_STYLE_LITERAL_RE.pattern}|(?P<receipt>"
+    rf"\[{{1,2}}{_SONG_RECEIPT_LABEL}\]{{1,2}}|"
+    rf"［{{1,2}}{_SONG_RECEIPT_LABEL}］{{1,2}}|【{_SONG_RECEIPT_LABEL}】)"
+)
+
+
+def strip_song_receipts(text: str) -> tuple[str, bool]:
+    """移除草稿中冒充发送回执的标签，保留引文和代码里的示例。"""
+    found = False
+
+    def replace(match: re.Match) -> str:
+        nonlocal found
+        if match.lastgroup == "receipt":
+            found = True
+            return ""
+        return match.group()
+
+    cleaned = _SONG_RECEIPT_OR_LITERAL_RE.sub(replace, text)
+    return (cleaned.strip(), True) if found else (text, False)
 
 
 class Reply(str):
@@ -849,7 +876,7 @@ class Reply(str):
         return obj
 
 
-def extract_action_tags(text: str) -> tuple[str, dict]:
+def extract_action_tags(text: str, *, sticker_groups: Collection[str] = ()) -> tuple[str, dict]:
     """剥掉语音、表情和唱歌标记，返回干净文本与动作字典。
 
     标记是**模型对下游动作的意图**，不是给人看的话；任何链路（发送/记忆/转述）
@@ -868,6 +895,12 @@ def extract_action_tags(text: str) -> tuple[str, dict]:
         return ""
 
     clean = _ACTION_TAG_RE.sub(_sub, text or "")
+    # 仅清理句尾的已知类别简称，不把格式写错的标签升级成发图动作。
+    while sticker_groups and (tail := _TRAILING_STICKER_SHORTHAND_RE.search(clean)):
+        if (tail.group("bare") or tail.group("single")).strip() not in sticker_groups:
+            break
+        prefix = clean[:tail.start()].rstrip("，,、 \t\r\n")
+        clean = prefix + tail.group("punct") if prefix else ""
     # 标记常跟在句末，剥掉后别留双空格/悬空逗号
     clean = re.sub(r"[ 	]{2,}", " ", clean).strip()
     clean = re.sub(r"[，,、]\s*$", "", clean).strip()

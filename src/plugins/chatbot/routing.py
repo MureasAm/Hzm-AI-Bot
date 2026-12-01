@@ -310,7 +310,9 @@ async def classify_l3(deepseek_client, user_msg: str, history_text: str,
         prompt += (
             '\n\n【点歌判定】在同一个 JSON 添加 "song_request"。'
             '只判断下面引号内的用户本人正文有没有当下请灰泽满唱或发歌。'
-            '上文仅用于识别指代及回答“想听哪首/要发完整版吗”这种追问；引用、转述、称赞、'
+            '上文用于识别指代，或判断用户是否同意灰泽满上一轮明确提出的唱歌、选曲或补发录音。'
+            '短答“好吧好吧”也可以是同意，前提是上一轮确实提出了该动作；上一轮只说已经发出、拒唱或讨论歌曲时不算。'
+            '引用、转述、称赞、'
             '问会不会唱、只说想听她唱歌、聊别人的歌、将来的邀约、取消或否定都返回 null。'
             '如果同批前面点歌、后面撤销，按撤销。\n'
             '有邀请时填 {"mode": "clip", "title": ""}，'
@@ -318,6 +320,7 @@ async def classify_l3(deepseek_client, user_msg: str, history_text: str,
             '说唱/哼、给两句、挑一首：clip；只有明确要求整首时填 full，是否点歌名都一样；'
             '“刚才那首发完整版”“完整版呢”指刚发的唱段：recent_full；'
             '“换一首”：another；要求从某时刻/某句开始或同首再来一段：other_part。'
+            '同意再来一首：another。肯定补发录音时沿用明确指认的曲目，未指认就留空。'
             '紧接在她明确询问“要发某首完整版吗”之后答应：full，并填那首歌名。'
             '完整版默认也是语音条。只有用户本人本批明确提出要音频文件时，才在 full 或 recent_full 中加 "as_file": true。'
             '\n用户本人正文：' + json.dumps(song_text, ensure_ascii=False)

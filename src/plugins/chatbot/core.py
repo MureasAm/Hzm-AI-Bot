@@ -9,6 +9,7 @@ import random
 import asyncio
 import re
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 
@@ -34,7 +35,8 @@ from .retrieval import (
 )
 from .corpus_judge import judge_corpus
 from .chatlog import log_corpus_hits, log_block_hits, log_injection_trace, log_leak_guard
-from .config import get_llm_route, get_flag
+from .config import get_llm_route, get_flag, strip_reasoning_prefix
+from .stickers import sticker_group_names
 from .constants import SPLIT_DELAY_MIN_MS, SPLIT_DELAY_MAX_MS  # noqa: F401 — test_core 校验分段延迟上下限时读它
 from . import context_probe
 from . import addressing
@@ -62,7 +64,7 @@ from .reply_style import (
     clean_reply, is_echo_reply, is_emotion_only_query, uses_time_hook, starts_with_name,
     uses_hollow_opener, repeated_formula, is_meta_silence, planning_leak_reason,
     template_reply_reason, remove_independent_template_sentences, template_rewrite_preserves,
-    extract_action_tags, Reply,
+    extract_action_tags, strip_song_receipts, Reply,
 )
 from .session_memory import (
     probe_session, build_session_context, get_session, is_emoji_msg, previous_session_note,
@@ -502,7 +504,8 @@ def build_message_list(user_msg: str, fused_items: list,
                        song_context: str = "", authored_text: str | None = None,
                        material_uses: list[MaterialUse] | None = None,
                        association_use_ids: list[str] | None = None,
-                       turn_understanding: TurnUnderstanding | None = None) -> list:
+                       turn_understanding: TurnUnderstanding | None = None,
+                       show_sticker_action: bool = True) -> list:
     """按优先级组装发送给模型的消息列表。
 
     fused_items 为融合后的 RetrievalItem 列表（corpus + behavior），按源分组注入。
@@ -935,14 +938,9 @@ def build_message_list(user_msg: str, fused_items: list,
     # 可用动作（第 23 块，2026-11-11 试点）：只列能力，不写“什么时候该用”。
     # 主动发言路径不注（它不是聊天，主模型也不执行这条链路的动作）。
     if show_actions:
-        # 类别用**真实表情组名**，别让模型照着示例瞎编（编的类别会被执行层丢掉）
-        try:
-            from .stickers import load_stickers
-            groups = sorted({str(s.get("group") or "").strip()
-                             for s in load_stickers() if s.get("group")})
-        except Exception:
-            groups = []
-        action_note = inj.T("actions", groups="、".join(groups) or "（暂无表情）")
+        groups = sorted(sticker_group_names()) if show_sticker_action else []
+        sticker_line = inj.T("actions", "line", groups="、".join(groups)) if groups else ""
+        action_note = inj.T("actions", sticker_line=sticker_line)
         if song_context and not is_group:
             action_note += "\n" + song_context
         messages.append({"role": "system", "content": action_note})
@@ -1023,7 +1021,7 @@ def build_native_history_turns(user_id: str, *, limit: int = 10) -> list[dict]:
         t = entry.get("t")
         lead = _timed_prefix(t) if t is not None else ""
         if is_bot_line(text):
-            body = bot_line_text(text).strip()
+            body = strip_reasoning_prefix(bot_line_text(text))
             if not body or is_fallback_reply(body):
                 continue
             body = self_speech._localize_day_words(body, lead)
@@ -1167,7 +1165,7 @@ async def _maybe_rewrite_template_reply(
         print(f"[回复风格] {reason}: 复核未完成（{type(error).__name__}），保留原稿")
         return reply
 
-    revised = revised.strip() if isinstance(revised, str) else ""
+    revised = strip_reasoning_prefix(revised) if isinstance(revised, str) else ""
     if _template_revision_usable(reply, revised, user_text, recent_bot, user_name):
         print(f"[回复风格] {reason}: 已重写")
         return revised
@@ -1520,7 +1518,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
                       group_thread_note: str = "", group_batch_note: str = "",
                       reply_to: str = "", *, timed_user_transcript: str = "",
                       defer_memory: bool = False, quoted_message_ids: tuple[str, ...] = (),
-                      song_text: str | None = None, authored_text: str | None = None) -> str:
+                      song_text: str | None = None, authored_text: str | None = None,
+                      can_suggest_sticker: Callable[[str], bool] | None = None) -> str:
     """处理一条用户消息，返回机器人回复。vision_desc 为图片描述；batch_summary 为批量归纳。
 
     is_group=True 时按群会话处理：user_id 传群号（会话历史按群记），
@@ -1529,6 +1528,7 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     user_transcript 是本批完整文本（群聊带发言人和批内编号）。
     私聊的 timed_user_transcript 只用于模型请求的最后一条 user 消息。
     authored_text 是私聊用户亲自发出的文字，用于判定称呼方向和点歌。
+    can_suggest_sticker 在话题探测后读取本轮的表情包资格。
     defer_memory 让私聊调用方在确认发送后写入实际发出的文本。
     record_text 可覆盖落盘的正文，供群聊去掉批次标记后写入记忆。
 
@@ -1587,7 +1587,7 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
         if choice_index is not None:
             if _gap_sec is None or _gap_sec <= song_requests.OFFER_MAX_AGE:
                 song_choice = song_requests.confirmed_choice(choice_index, catalog, previous_reply)
-        elif song_requests.may_request_song(song_text, catalog, previous_reply):
+        elif song_requests.may_request_song(song_text, catalog, previous_reply, gap_seconds=_gap_sec):
             song_kwargs["song_text"] = song_text
     # 同一场对话内为空串。
     history_gap_note = humanize_gap(_gap_sec) if _gap_sec is not None else ""
@@ -1974,6 +1974,9 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
             same_request_arg = None
         if state_parts:
             state_dynamic = inj.T("state", "dynamic", parts="\n".join(state_parts))
+    show_sticker_action = can_suggest_sticker is None or can_suggest_sticker(
+        str(_session_state.get("topic_since") or "")
+    )
     messages = build_message_list(
         gen_user_msg, fused_items, history_arg,
         history_turns=history_turns,
@@ -2004,7 +2007,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
         request_context=request_context, reminders_context=reminders_context,
         state_stable=state_stable, state_dynamic=state_dynamic,
         event_context=event_context,
-        show_actions=show_actions, song_context=song_context, authored_text=current_authored,
+        show_actions=show_actions, show_sticker_action=show_sticker_action,
+        song_context=song_context, authored_text=current_authored,
     )
 
     # --- 🤖 调用大模型 ---
@@ -2138,7 +2142,15 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
         return reply
     # 动作标记（[[语音]] / [[表情:类别]]）先剥掉：它绝不能进记忆/转述/发送。
     # 剥出来的意图挂到 Reply 上，由 chat_window 执行（语音/表情包）。
-    no_tag_reply, actions = extract_action_tags(reply)
+    no_tag_reply, actions = extract_action_tags(
+        reply, sticker_groups=sticker_group_names() if "[" in reply else ()
+    )
+    if not is_group:
+        no_tag_reply, spoofed_song_receipt = strip_song_receipts(no_tag_reply)
+    else:
+        spoofed_song_receipt = False
+    if not show_sticker_action:
+        actions["sticker"] = ""
     song_number = actions.pop("song", None)
     delivery = song_options.get(song_number)
     without_promise = song_requests.remove_song_promise(
@@ -2166,6 +2178,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     elif song_number is not None and not no_tag_reply and not is_group:
         no_tag_reply = ("这段没选好，你想听哪首呀？" if song_options
                         else "刚刚那句没回好，能再说一下吗？")
+    if spoofed_song_receipt and not actions.get("song"):
+        no_tag_reply = "刚才没发出录音。"
     if song_request and not song_options:
         offer = song_requests.read_song_offer(no_tag_reply, catalog)
         if offer is not None:

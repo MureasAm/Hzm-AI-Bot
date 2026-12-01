@@ -40,6 +40,30 @@ class TestExtractChatContent:
     def test_normal_content_returned_stripped(self):
         assert extract_chat_content(_Resp([_Choice("  在。  ")])) == "在。"
 
+    @pytest.mark.parametrize(("content", "expected"), [
+        ("  <thinking> </thinking>，晚安呀，早点睡。", "晚安呀，早点睡。"),
+        ("<THINK>实际推理</THINK>\n正文", "正文"),
+    ], ids=["empty-thinking-prefix", "uppercase-think-prefix"])
+    def test_strips_bare_leading_thinking_block(self, content, expected):
+        assert extract_chat_content(_Resp([_Choice(content)])) == expected
+
+    @pytest.mark.parametrize("content", [
+        "```html\n<thinking>标签示例</thinking>\n```",
+        "`<think>标签示例</think>`",
+        "「<thinking>标签示例</thinking>」就是这行原文。",
+    ], ids=["fenced", "inline", "quoted"])
+    def test_keeps_literal_thinking_tag_examples(self, content):
+        assert extract_chat_content(_Resp([_Choice(content)])) == content
+
+    @pytest.mark.parametrize("content", [
+        "<thinking>只剩内部推理</thinking>",
+        "<thinking>没有闭合的内部推理",
+        "<thinking>错闭合的内部推理</think>\n正文",
+    ], ids=["reasoning-only", "unclosed", "mismatched-close"])
+    def test_unusable_thinking_prefix_raises_for_missing_body(self, content):
+        with pytest.raises(RuntimeError):
+            extract_chat_content(_Resp([_Choice(content)]))
+
     def test_choices_none_raises_readable_error(self):
         # 上游偶发返回 choices: null —— 报错必须说人话，而不是 'NoneType' object is not subscriptable
         with pytest.raises(RuntimeError) as e:
@@ -158,6 +182,14 @@ class TestModelFallbackChain:
         empty = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="  "))])
         chain = self._chain(("m1", empty, None), ("m2", "二层的", None))
         assert _text(await chain.create(model="m1", messages=[])) == "二层的"
+
+    async def test_unclosed_thinking_prefix_falls_through_to_next_layer(self):
+        second = []
+        chain = self._chain(("m1", "<thinking>缺失闭合的内部推理", None),
+                            ("m2", "下一层正常正文。", None, second))
+
+        assert extract_chat_content(await chain.create(model="m1", messages=[])) == "下一层正常正文。"
+        assert second and second[0]["model"] == "m2"
 
     async def test_bad_shape_on_last_layer_is_returned_as_is(self):
         """最后一层也坏 → 原样返回，让调用方照旧报错（保留那句能看懂的日志）。"""

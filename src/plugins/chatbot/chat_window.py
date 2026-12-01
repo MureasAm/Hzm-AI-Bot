@@ -507,6 +507,8 @@ async def _flush(win: _UserWindow) -> None:
                               reply_to=reply_to if not win.is_private else "",
                               quoted_message_ids=quoted_message_ids,
                               defer_memory=win.is_private,
+                              can_suggest_sticker=lambda topic: not _sticker_block_reason(
+                                  _sticker_state.get(win.target_id), topic),
                               **record_kwargs)
     # <reply:编号>：桥接式群聊的“接某一条”协议。只在群聊生效；
     # 编号映射到本批消息的 QQ message_id，发送时变成引用回复。
@@ -703,6 +705,16 @@ def _sticker_st(target_id: str) -> dict:
                     "sent": False, "topic": None})
 
 
+def _sticker_block_reason(state: dict | None, topic: str) -> str:
+    if state is None:
+        return ""
+    if state.get("sent") and state.get("topic") == topic:
+        return "topic_used"
+    if state["turns"] < STICKER_COOLDOWN_TURNS:
+        return "cooldown"
+    return ""
+
+
 async def _maybe_send_sticker(win: _UserWindow, reply: str,
                               context: str = "", preferred_group: str = "") -> None:
     """双闸：同一话题只发一张 + 发过之后 5 轮内不再发。
@@ -719,12 +731,11 @@ async def _maybe_send_sticker(win: _UserWindow, reply: str,
         # 新话题：解除“同话题一张”，但 **turns 不重置**，5 轮闸继续生效
         st["topic"] = topic
         st["sent"] = False
-    if st.get("sent"):
-        log_event("topic_used", session=win.target_id, kind=kind)
-        return
-    if st["turns"] < STICKER_COOLDOWN_TURNS:
-        st["turns"] += 1
-        log_event("cooldown", session=win.target_id, kind=kind)
+    blocked = _sticker_block_reason(st, topic)
+    if blocked:
+        if blocked == "cooldown":
+            st["turns"] += 1
+        log_event(blocked, session=win.target_id, kind=kind)
         return
     deepseek_client, zhipu_client = _get_clients()
     # 语境给表情包模型：只看 reply 时它不知道对面刚说了什么/什么情绪，

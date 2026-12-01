@@ -332,7 +332,7 @@ async def deliver_proactive(bot, user_id, text: str,
     """把一条主动发言送到一个用户；返回 "voice" / "text"。
 
     2026-10-23 用户定：触发主动发言时**直接走语音**，不再推动态/微博原文；
-    配图随语音一起发。TTS 合成失败或内容不适合念（长英文/链接残留）→ 发文字版
+    配图随语音一起发。TTS 合成失败或内容含英文字母时发文字版
     （仍然不推原文）。所有异常由调用方按“单个好友失败不中断”处理。
     """
     from nonebot.adapters.onebot.v11 import Message, MessageSegment

@@ -175,8 +175,9 @@ async def test_removing_an_independent_formula_keeps_the_rest_verbatim(monkeypat
     assert calls == []
 
 
-async def test_template_rewrite_uses_main_reply_client_once_and_preserves_anchors(monkeypatch):
-    calls = _mock_reply_client(monkeypatch, _PLAIN_REPLY)
+@pytest.mark.parametrize("prefix", ["", "<think> </think>，"], ids=["plain", "wrapped"])
+async def test_template_rewrite_uses_main_reply_client_once_and_preserves_anchors(monkeypatch, prefix):
+    calls = _mock_reply_client(monkeypatch, prefix + _PLAIN_REPLY)
     messages = [{"role": "user", "content": _QUESTION}]
 
     rewritten = await core._maybe_rewrite_template_reply(messages, _LONG_FORMULA, _QUESTION)

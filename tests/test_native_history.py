@@ -22,6 +22,15 @@ def test_native_turns_roles_and_labels():
     ]
 
 
+def test_native_turns_remove_old_reasoning_wrappers_from_assistant_only():
+    memory.append_user_history("u1", "<thinking> 是什么？", "<thinking> </thinking>，晚安。")
+
+    assert core.build_native_history_turns("u1") == [
+        {"role": "user", "content": "<thinking> 是什么？"},
+        {"role": "assistant", "content": "晚安。"},
+    ]
+
+
 def test_native_turns_skip_fallback_and_merge_same_role():
     memory.append_user_history("u1", "在吗", "")
     memory.append_bot_message("u1", core._FALLBACK_REPLY)

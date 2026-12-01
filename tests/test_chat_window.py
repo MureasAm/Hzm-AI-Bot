@@ -911,6 +911,7 @@ class TestStickerTopicAndTurns:
         box = {"v": "topic-1"}
         win, calls = await self._setup(monkeypatch, box)
         await cw._maybe_send_sticker(win, "无语了")
+        assert cw._sticker_block_reason(cw._sticker_st(win.target_id), box["v"]) == "topic_used"
         await cw._maybe_send_sticker(win, "无语了")
         assert len(calls) == 1, "同一话题第二次不该再判定/发送"
 
@@ -919,9 +920,13 @@ class TestStickerTopicAndTurns:
         win, calls = await self._setup(monkeypatch, box)
         await cw._maybe_send_sticker(win, "无语了")
         box["v"] = "topic-2"
-        for _ in range(5):                     # 发后 5 轮：只走冷却，不问模型
+        state = cw._sticker_st(win.target_id)
+        for turns in range(5):                 # 发后 5 轮：只走冷却，不问模型
+            assert cw._sticker_block_reason(state, box["v"]) == "cooldown"
+            assert state["turns"] == turns      # 提示组装查询资格时不计轮
             await cw._maybe_send_sticker(win, "无语了")
         assert len(calls) == 1
+        assert cw._sticker_block_reason(state, box["v"]) == ""
         await cw._maybe_send_sticker(win, "无语了")   # 第 6 轮才允许
         assert len(calls) == 2
 

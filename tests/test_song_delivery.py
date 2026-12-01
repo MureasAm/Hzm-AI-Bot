@@ -7,7 +7,7 @@ from nonebot.adapters.onebot.v11 import Message
 
 from src.plugins import chatbot
 from src.plugins.chatbot import chat_window as cw
-from src.plugins.chatbot import core, reply_evidence, session_memory
+from src.plugins.chatbot import core, reply_evidence, reply_style, session_memory
 
 
 async def test_song_intent_preserves_ingress_order_when_same_second_quote_is_slow(monkeypatch):
@@ -176,3 +176,17 @@ async def test_song_failure_or_newer_message_never_leaves_success_receipt(monkey
         assert "没发出去" in sent[1]
     assert not session_memory.last_song(user)
     assert not reply_evidence.recall_turns(user, terms=["星星"])
+
+
+@pytest.mark.parametrize(("draft", "cleaned", "found"), [
+    ("测试文本甲。[唱歌片段]", "测试文本甲。", True),
+    ("[唱歌文件]测试文本乙。", "测试文本乙。", True),
+    ("[唱歌完整版]", "", True),
+    ("给你。［歌曲文件］", "给你。", True),
+    ("【唱歌片段】给你。[[唱歌完整版]]", "给你。", True),
+    ("你看到的「[唱歌片段]」是文字。", "你看到的「[唱歌片段]」是文字。", False),
+    ("`[唱歌文件]`不是音频。", "`[唱歌文件]`不是音频。", False),
+    ("[歌曲推荐]《星星》", "[歌曲推荐]《星星》", False),
+])
+def test_song_receipt_cleanup_only_removes_unquoted_reserved_labels(draft, cleaned, found):
+    assert reply_style.strip_song_receipts(draft) == (cleaned, found)

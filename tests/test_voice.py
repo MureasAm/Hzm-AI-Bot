@@ -452,7 +452,7 @@ _LONG = "灰泽满今天直播聊得特别开心，下次有空我们再一起�
 
 def _cache_path(text):
     h = hashlib.md5(v._tts_text(text).encode("utf-8")).hexdigest()
-    return v.VOICE_CACHE_DIR / "v5-turbo" / "tail-v2" / f"voice_{h}.wav"
+    return v.VOICE_CACHE_DIR / "v5-turbo" / "s1v3-e10" / "tail-v2" / f"voice_{h}.wav"
 
 
 class TestExpectSeconds:
@@ -567,18 +567,17 @@ class TestAcceptance:
         assert clean > hollow
 
 
-class TestTextLang:
-    """按文本选 text_lang（原来写死 zh，整句英文会失真）。"""
+class TestEnglishVoiceFallback:
 
-    @pytest.mark.parametrize("text,lang", [
-        ("灰泽满今天很困", "zh"),
-        ("灰泽满今天很困，just kidding", "zh"),      # 夹带英文词：中文前端能念
-        ("Hello everyone, this is a test", "en"),
-        ("123456", "zh"),
-        ("", "zh"),
+    @pytest.mark.parametrize("text,allowed", [
+        ("灰泽满今天很困", True),
+        ("灰泽满今天很困，just kidding", False),
+        ("Hello everyone, this is a test", False),
+        ("晚安（ＡＩ）", False),
+        ("hzm今天很困", False),
     ])
-    def test_detect(self, text, lang):
-        assert v._text_lang(text) == lang
+    def test_forced_voice_checks_the_original_text(self, text, allowed):
+        assert should_voice(text, force=True) is allowed
 
 
 # ————————————————— 合成：缓存复检 / 重试 / 预算 —————————————————
@@ -731,7 +730,7 @@ class TestSynthesize:
     async def test_old_cache_is_regenerated_with_quiet_ending(self, voice_env, monkeypatch):
         text = "晚安呀"
         digest = hashlib.md5(text.encode("utf-8")).hexdigest()
-        legacy = v.VOICE_CACHE_DIR / f"voice_{digest}.wav"
+        legacy = v.VOICE_CACHE_DIR / "v5-turbo" / "tail-v2" / f"voice_{digest}.wav"
         legacy.parent.mkdir(parents=True)
         _write_wav(legacy, [("tone", 0.75), ("quiet", 0.05)])
         old_bytes = legacy.read_bytes()
@@ -876,13 +875,15 @@ class TestSynthesize:
         out = await v._synthesize(_LONG)
         assert box["n"] == 2 and out
 
-    async def test_english_uses_en_text_lang(self, voice_env, monkeypatch):
-        text = "Hello everyone, this is a test of the voice system"
+    async def test_english_skips_cache_and_synthesis(self, voice_env, monkeypatch):
+        text = "晚安，记得看看QQ消息"
+        cached = _cache_path(text)
+        cached.parent.mkdir(parents=True)
+        _write_wav(cached, [("tone", 2.5)])
         box = _fake_httpx(monkeypatch, [_wav_bytes([("tone", 5.0)])])
-        await v._synthesize(text)
-        assert box["json"][0]["text_lang"] == "en"
-        assert box["json"][0]["text"] == "Hello everyone this is a test of the voice system"
-        assert box["json"][0]["prompt_lang"] == "zh"   # 参考音频是中文的
+        assert await v.synthesize_voice(text) is None
+        assert await v.synthesize_voice("Hello everyone") is None
+        assert box["n"] == 0
 
     async def test_chinese_uses_zh_text_lang(self, voice_env, monkeypatch):
         box = _fake_httpx(monkeypatch, [_wav_bytes([("tone", 6.0)])])
@@ -996,17 +997,17 @@ class TestProactiveTtsNumbers:
         assert v.numbers_to_chinese("101") == "一百零一"
         assert v.numbers_to_chinese("2026") == "二零二六"   # 4 位按年份逐位
 
-    def test_prepare_keeps_common_latin_and_converts(self):
-        text, why = v.prepare_proactive_tts("B站18:00见，mua")
+    def test_prepare_converts_chinese_notice_times(self):
+        text, why = v.prepare_proactive_tts("今晚18:00见")
         assert why == ""
         assert "十八点" in text and not any(ch.isdigit() for ch in text)
 
-    def test_prepare_rejects_long_latin(self):
-        text, why = v.prepare_proactive_tts("VirtuaReal 18:00 见")
-        assert text == "" and why.startswith("latin:")
+    def test_prepare_rejects_latin_even_in_common_terms(self):
+        for original in ("VirtuaReal 18:00 见", "B站18:00见", "晚安，去QQ聊"):
+            text, why = v.prepare_proactive_tts(original)
+            assert text == "" and why.startswith("latin:")
 
-    def test_prepare_strips_links(self):
-        text, why = v.prepare_proactive_tts("看这个 https://example.com/a")
-        assert why == "" and "http" not in text
-        text, why = v.prepare_proactive_tts("https://example.com/a")
-        assert text == "" and why == "empty"
+    def test_prepare_leaves_links_for_text_delivery(self):
+        for original in ("看这个 https://example.com/a", "https://example.com/a"):
+            text, why = v.prepare_proactive_tts(original)
+            assert text == "" and why.startswith("latin:")

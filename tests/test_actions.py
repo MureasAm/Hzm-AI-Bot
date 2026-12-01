@@ -2,9 +2,12 @@
 """动作标记（[[语音]]/[[表情:类别]]）与动作回执。"""
 from datetime import datetime, timedelta
 
+import pytest
+
 from src.plugins.chatbot import core
 from src.plugins.chatbot import reply_style
 from src.plugins.chatbot import session_memory as sm
+from src.plugins.chatbot import stickers
 
 
 class TestActionTags:
@@ -17,6 +20,25 @@ class TestActionTags:
         text, actions = reply_style.extract_action_tags("好耶，那我不客气了 [[表情:开心]]")
         assert text == "好耶，那我不客气了"
         assert actions == {"voice": False, "sticker": "开心"}
+
+    @pytest.mark.parametrize(("draft", "expected_text"), [
+        ("收到啦[[害羞腼腆]]", "收到啦"),
+        ("收到啦 [表情:喜欢心动]", "收到啦"),
+    ], ids=["bare-group", "single-brackets"])
+    def test_malformed_known_sticker_tags_are_removed_without_requesting_sticker(self, draft, expected_text):
+        text, actions = reply_style.extract_action_tags(draft, sticker_groups={"害羞腼腆", "喜欢心动"})
+
+        assert text == expected_text
+        assert actions == {"voice": False, "sticker": ""}
+
+    def test_known_groups_keep_valid_actions_and_literal_brackets(self):
+        body = "原话是「[[害羞腼腆]]」；代码是`[表情:喜欢心动]`；[备注]和[[未知组]]照发。"
+        draft = body + " [[表情:喜欢心动]]"
+
+        text, actions = reply_style.extract_action_tags(draft, sticker_groups={"害羞腼腆", "喜欢心动"})
+
+        assert text == body
+        assert actions == {"voice": False, "sticker": "喜欢心动"}
 
     def test_both_tags_and_trailing_comma(self):
         text, actions = reply_style.extract_action_tags("知道啦，[[表情：害羞]] [[语音]]")
@@ -40,6 +62,20 @@ class TestActionsBlock:
         off = core.build_message_list("在吗", [], [])
         assert any("你可以做的动作" in m["content"] for m in on)
         assert not any("你可以做的动作" in m["content"] for m in off)
+    def test_sticker_cooldown_hides_sticker_capability_but_keeps_voice(self, monkeypatch):
+        monkeypatch.setattr(stickers, "load_stickers", lambda: [{"group": "测试表情组甲"}])
+        enabled = core.build_message_list("在吗", [], [], show_actions=True)
+        cooling_down = core.build_message_list(
+            "在吗", [], [], show_actions=True, show_sticker_action=False,
+        )
+        default_content = "\n".join(message["content"] for message in enabled)
+        cooldown_content = "\n".join(message["content"] for message in cooling_down)
+
+        assert "[[语音]]" in cooldown_content
+        assert "[[表情:" not in cooldown_content
+        assert "测试表情组甲" not in cooldown_content
+        assert "[[表情:" in default_content
+        assert "测试表情组甲" in default_content
 
 
 class TestActionReceipts:
