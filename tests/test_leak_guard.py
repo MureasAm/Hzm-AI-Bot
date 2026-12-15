@@ -149,3 +149,27 @@ async def test_generate_reply_accepts_plain_list_content(monkeypatch, body, firs
 
     assert result == body
     assert fake.chat.completions.calls == (2 if first_leaks else 1)
+
+
+GROUP_DRAFT = (
+    "用户小甲提到一部电影。这是群聊，没人直接问。可以接一句。"
+    "根据回复规则，没看过不能假装看过。最终回复：「只听过名字。」"
+)
+
+
+def test_prose_draft_signals_do_not_depend_on_title_or_speaker():
+    for text in (GROUP_DRAFT, "按照角色设定，我可以简单回一句，今天真冷。",
+                 "用户小甲发了张图。我来回一句。最终回复：「这个好看。」"):
+        assert planning_leak_reason(text) == "正文式草稿"
+
+
+def test_group_chat_and_ordinary_reply_advice_are_allowed():
+    for text in ("这是群聊，大家都能看见。", "用户小甲提到的电影我也没看过。",
+                 "可以简短回一句。回复：“收到。”", "我是按角色设定画的，你看像不像？"):
+        assert not planning_leak_reason(text)
+
+
+async def test_group_prose_draft_rewritten_before_splitting(monkeypatch):
+    core, fake = _patch_core(monkeypatch, [GROUP_DRAFT, CLEAN])
+    assert await core.generate_reply([{"role": "user", "content": "甲：聊电影吧"}]) == CLEAN
+    assert fake.chat.completions.calls == 2

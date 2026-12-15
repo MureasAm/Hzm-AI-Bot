@@ -389,7 +389,8 @@ def _clean_wav(wav_path: Path, *, check_opening_interjection: bool = False) -> t
             return 0.0, 0.0
         wins = _windows(a, rate)
         vals = [_rms(a[lo:hi]) for lo, hi in wins]
-        loud = [v > _active_threshold(vals) for v in vals]
+        threshold = _active_threshold(vals)
+        loud = [v > threshold for v in vals]
         if not any(loud):
             return 0.0, len(a) / rate      # 整段无声：不裁
         first = loud.index(True)
@@ -444,7 +445,7 @@ def _clean_wav(wav_path: Path, *, check_opening_interjection: bool = False) -> t
             w.setframerate(rate)
             w.writeframes(cleaned.tobytes())
         os.replace(tmp, wav_path)
-        return sum(1 for v in loud if v) * _SILENCE_WIN_SEC, (len(cleaned) - extra_tail) / rate
+        return sum(loud) * _SILENCE_WIN_SEC, (len(cleaned) - extra_tail) / rate
     except Exception:
         return 0.0, _wav_duration(wav_path)   # 裁不动就发原件，别把语音裁没了
 
@@ -473,6 +474,11 @@ _MIN_TOTAL_SEC = 5.0      # 短句只查"总长不超过这个绝对上限"，�
 _CHECK_MIN_CHARS = 8      # 短于这么多字不查"读完整"（"晚安"本来就短）
 
 _CJK_RE = re.compile(r"[一-鿿]")
+
+# 分段后由 TTS 服务在片段之间插入静音。切换分段方式时更换缓存代际。
+_SPLIT_METHOD = "cut5"
+_FRAGMENT_INTERVAL = 0.3
+_CACHE_LAYOUT = "tail-v3"
 
 # 重试：同一句话换温度重合成。GPT-SoVITS 偶发截断/空洞，换温度能救回一部分。
 _TTS_TEMPERATURES = (0.8, 0.95, 0.85)
@@ -546,6 +552,23 @@ def _quality_score(sec: float, total: float, expect: float) -> float:
     return sec if total <= limit else sec * (limit / total)
 
 
+def _tts_payload(text: str, ref_path: Path, prompt_text: str, temperature: float,
+                 *, use_turbo: bool) -> dict:
+    """组装单次合成请求。V2 不接收 Turbo 的专属参数。"""
+    payload = {
+        "text": text, "text_lang": "zh",
+        "ref_audio_path": str(ref_path),
+        "prompt_text": prompt_text, "prompt_lang": "zh",
+        "top_k": 5, "top_p": 0.85, "temperature": temperature,
+        "speed_factor": 1.0, "media_type": "wav",
+        "text_split_method": _SPLIT_METHOD,
+        "fragment_interval": _FRAGMENT_INTERVAL,
+    }
+    if use_turbo:
+        payload.update(sample_steps=4, cfg_rate=0.0, use_cuda_graph=False, use_flash_attention=False)
+    return payload
+
+
 async def _synthesize(reply_text: str, deadline: float | None = None) -> str | None:
     """GPT-SoVITS 合成 → wav 路径（带缓存）。未启用 / 失败 / 超预算返回 None。
 
@@ -568,7 +591,7 @@ async def _synthesize(reply_text: str, deadline: float | None = None) -> str | N
     h = hashlib.md5(cache_key.encode("utf-8")).hexdigest()
     # e10 单独保存，避免回放旧 GPT 在同一台词上生成的音频。
     cache_dir = VOICE_CACHE_DIR / "v5-turbo" / "s1v3-e10" if use_turbo else VOICE_CACHE_DIR
-    cached = cache_dir / "tail-v2" / f"{stem}_{h}.wav"
+    cached = cache_dir / _CACHE_LAYOUT / f"{stem}_{h}.wav"
     expect = _expect_seconds(text)
     if cached.exists():
         # 缓存读回**必须复检**：不然历史坏条子（空洞/截断，3400+ 个文件里的那些）
@@ -589,9 +612,7 @@ async def _synthesize(reply_text: str, deadline: float | None = None) -> str | N
     # 短句多试几次（2026-10-30 实测）：模型对短句是**双峰**的——同一个文本反复合成，
     # 要么正常（1.4~3s），要么直接给个 0.34s/峰值 600 的空壳，或者只念半句就停。
     # 单次坏率约 1/3，3 次全坏 ≈ 3.7%；短句每次编译只要 1~2s，试到 6 次能把全坏压到 0.4%。
-    temps = list(_TTS_TEMPERATURES)
-    if expect < 3.0:
-        temps = temps + list(_TTS_TEMPERATURES)
+    temps = _TTS_TEMPERATURES * (2 if expect < 3.0 else 1)
     for attempt, temperature in enumerate(temps):
         left = None if deadline is None else deadline - loop.time()
         if left is not None and left < _TTS_MIN_ATTEMPT_SEC:
@@ -605,20 +626,9 @@ async def _synthesize(reply_text: str, deadline: float | None = None) -> str | N
         cur_ref = pool[attempt % len(pool)]
         prompt_text = _read_prompt_text(cur_ref)
         try:
-            # trust_env=False：本地 TTS 必须直连 127.0.0.1，不能吃系统/环境代理。
-            # 2026-11-01 实测：trust_env 默认 True 时请求被代理链断成
-            # RemoteProtocolError（Server disconnected）；同一请求 false → 200 + wav。
-            payload = {
-                "text": retry_text if attempt else text, "text_lang": "zh",
-                "ref_audio_path": str(cur_ref),
-                "prompt_text": prompt_text, "prompt_lang": "zh",
-                "top_k": 5, "top_p": 0.85, "temperature": temperature,
-                "speed_factor": 1.0, "media_type": "wav",
-                # 整句合成不分段：api 默认 cut5 分段会吞句子（复现：28字句丢"就放纵了一下"）
-                "text_split_method": "cut0",
-            }
-            if use_turbo:
-                payload.update(sample_steps=4, cfg_rate=0.0, use_cuda_graph=False, use_flash_attention=False)
+            payload = _tts_payload(retry_text if attempt else text, cur_ref, prompt_text,
+                                   temperature, use_turbo=use_turbo)
+            # 本地 TTS 直连，避免系统代理断开连接。
             async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
                 resp = await client.post(SOVITS_URL, json=payload)
             if resp.status_code == 200 and resp.content:

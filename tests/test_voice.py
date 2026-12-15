@@ -452,7 +452,7 @@ _LONG = "灰泽满今天直播聊得特别开心，下次有空我们再一起�
 
 def _cache_path(text):
     h = hashlib.md5(v._tts_text(text).encode("utf-8")).hexdigest()
-    return v.VOICE_CACHE_DIR / "v5-turbo" / "s1v3-e10" / "tail-v2" / f"voice_{h}.wav"
+    return v.VOICE_CACHE_DIR / "v5-turbo" / "s1v3-e10" / v._CACHE_LAYOUT / f"voice_{h}.wav"
 
 
 class TestExpectSeconds:
@@ -730,7 +730,9 @@ class TestSynthesize:
     async def test_old_cache_is_regenerated_with_quiet_ending(self, voice_env, monkeypatch):
         text = "晚安呀"
         digest = hashlib.md5(text.encode("utf-8")).hexdigest()
-        legacy = v.VOICE_CACHE_DIR / "v5-turbo" / "tail-v2" / f"voice_{digest}.wav"
+        # tail-v2 = **旧上限**：分段合成（cut5+间隔）改了停顿和总长，旧音频不再等价，
+        # 所以读缓存不能命中它，新产物要落到当前布局（v._CACHE_LAYOUT）里。
+        legacy = v.VOICE_CACHE_DIR / "v5-turbo" / "s1v3-e10" / "tail-v2" / f"voice_{digest}.wav"
         legacy.parent.mkdir(parents=True)
         _write_wav(legacy, [("tone", 0.75), ("quiet", 0.05)])
         old_bytes = legacy.read_bytes()
@@ -738,10 +740,21 @@ class TestSynthesize:
 
         path = await v._synthesize(text)
         assert path and Path(path) != legacy
+        assert v._CACHE_LAYOUT in Path(path).parts
         assert _dur(Path(path)) == pytest.approx(0.95)
         assert await v._synthesize(text) == path
         assert box["n"] == 1
         assert legacy.read_bytes() == old_bytes
+
+    async def test_text_is_synthesized_in_segments_for_pauses(self, voice_env, monkeypatch):
+        """分段与片段间隔必须一起传给 TTS 服务。"""
+        text = "灰泽满今天直播聊得特别开心，下次有空我们再一起好好玩呀。"
+        box = _fake_httpx(monkeypatch, [_wav_bytes([("tone", 6.5)])])
+
+        await v._synthesize(text)
+        payload = box["json"][0]
+        assert payload["text_split_method"] == "cut5"
+        assert payload["fragment_interval"] == 0.3
 
     async def test_short_truncated_candidate_retries(self, voice_env, monkeypatch):
         # 保留的轻声尾段不会把只读了半句的候选抬过完整度门槛。

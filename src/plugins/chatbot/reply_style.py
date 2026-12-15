@@ -303,6 +303,25 @@ _PLANNING_REPLY_STEPS_RE = re.compile(
 )
 
 
+# 草稿通常组合了上下文、规则权衡和候选台词，单独一个信号不够。
+_DRAFT_CONTEXT_RE = re.compile(
+    r"(?:^|[。！？；\n])\s*(?:用户[^，。！？；：:\n]{1,32}?(?:提到|发来|发了|问了|说了|在说|表示)"
+    r"|(?:这是|现在是|当前是|这里是)群聊|(?:本轮|当前)用户)"
+)
+_DRAFT_RULE_RE = re.compile(
+    r"(?:按(?:照)?|遵守|根据|遵循|符合)(?:我的|她的|这个)?(?:事实纪律|角色设定|人设要求|回复规则)"
+    r"|(?:角色设定|人设|本轮回复)(?:要求|要保持|需要|不能|应该)"
+)
+_DRAFT_INTENT_RE = re.compile(
+    r"(?:我来|我可以|可以|应该|考虑|适合|决定)(?:简短地?|谨慎地?|直接|简单地?|这样)?"
+    r"(?:接一句|回一句|回复一句|这样回|这样回复)"
+)
+_DRAFT_OUTPUT_RE = re.compile(
+    r"(?:^|[。！？；\n])\s*(?:最终|正式|实际|备选|候选)?(?:回复|回应|回|回答|输出|台词)"
+    r"\s*[：:]\s*[“「『\"]"
+)
+
+
 def planning_leak_reason(reply: str) -> str:
     """回复里是否混进了"分析/计划/参考腔调/旁白"；返回命中的特征，干净则空串。
 
@@ -315,6 +334,11 @@ def planning_leak_reason(reply: str) -> str:
     m = _PLANNING_STRONG_RE.search(t)
     if m:
         return m.group(0)
+    if _DRAFT_RULE_RE.search(t):
+        if _DRAFT_CONTEXT_RE.search(t) or _DRAFT_INTENT_RE.search(t) or _DRAFT_OUTPUT_RE.search(t):
+            return "正文式草稿"
+    elif _DRAFT_CONTEXT_RE.search(t) and _DRAFT_INTENT_RE.search(t) and _DRAFT_OUTPUT_RE.search(t):
+        return "正文式草稿"
     # 只有分点不够。真实事故还带着本轮用户分析和一组给模型自己的起草备注。
     if _PLANNING_REPLY_STEPS_RE.search(t) or (
         _PLANNING_USER_ANALYSIS_RE.search(t)
