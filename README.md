@@ -12,7 +12,7 @@
 
 ## 一些功能与特点
 
-当前项目版本：**V13.3（2026-12-16）**。
+当前项目版本：**V13.4（2026-12-16）**。
 
 自 2026 年 9 月起，她一直在真实的 QQ 环境里运行：日志覆盖 47 天、约 4.4 万轮对话。
 
@@ -61,7 +61,7 @@ Tips：此处的模型呈现只是暂时参考，为了考虑成本和质量会�
 | 视觉模型 | apigoto `glm-5.3-flash` |
 | Embedding | 智谱 `embedding-3` |
 | 天气 / 农历 | 和风天气（按用户记城市） / lunar-python（本地） |
-| B 站 / 微博 | bilibili-api-python + 公共接口 / cookie jar 会话 |
+| B 站 / 微博 | 直播用 B 站 API，动态优先 RSSHub，原接口备用 |
 | 语音 | GPT-SoVITS（本地权重）；faster-whisper（离线素材转写） |
 | 数据存储 | JSON（人格、记忆、向量） |
 
@@ -85,7 +85,17 @@ pip install -e ".[dev]"
 
 测试：`.venv\Scripts\python.exe -m pytest -q`。当前测试收集数和复核方式见 [地图 §10](docs/地图.md#10-数字来源复核用-全仓数字的权威在这一节)。
 
-全量离线测试可用 `.venv\Scripts\python.exe -m pytest -q` 运行。本版收集 2357 个用例，其中 1 个设计跳过。
+全量离线测试可用 `.venv\Scripts\python.exe -m pytest -q` 运行。本版收集 2370 个用例，其中 1 个设计跳过。
+
+### B 站和微博监听（可选）
+
+在 `.env.prod` 填写 `BILI_UID`、`WEIBO_UID`，留空的账号不启动监听。先启动 [RSSHub](https://github.com/DIYgod/RSSHub)，再启动 bot。默认 `RSSHUB_BASE_URL=http://127.0.0.1:1200`，也可改成受信任实例的根地址。
+
+本机自建可使用 Node.js 26.13 和 pnpm。在 RSSHub 仓库运行 `pnpm install --frozen-lockfile`、`pnpm build`，设置环境变量 `LISTEN_INADDR_ANY=false`、`CACHE_TYPE=memory`、`CACHE_EXPIRE=90`，再运行 `pnpm start`。缓存单位为秒。
+
+- B 站直播沿用原 API 和 `BILI_INTERVAL`（默认 60 秒）。动态单独请求 `/bilibili/user/dynamic/{uid}?format=json`，基础间隔至少 120 秒。RSSHub 失败时回退原动态接口。置顶标记和换图仍由原接口确认，约每 5 分钟检查，周表公告触发立即刷新。
+- 微博请求 `/weibo/user/{uid}?format=json`，`PUSH_INTERVAL` 默认 180 秒，基础间隔至少 120 秒。公开内容无需手填 Cookie。仅登录可见的内容和平台风控可能限制访问。RSSHub 失败时，有 `WEIBO_COOKIE` 就走原接口，否则保留状态等下一轮。bot 不向 RSSHub 传递平台 Cookie。
+- 各路独立轮询并带随机抖动。启动时只对齐最新 ID，沿用 `data/bili_state.json`、`data/weibo_state.json`，无需删除或迁移。每轮仍只处理最新一条，停机期间不补发。
 
 ## 人格蒸馏流水线
 Tips：人格蒸馏的处理主要在前期，目前还在稳定功能与提高质量的过程中，主要需要增加的数据是Corpus和Behaviors内容的增加。
@@ -106,7 +116,7 @@ Tips：人格蒸馏的处理主要在前期，目前还在稳定功能与提高�
 
 ```
 bot.py                  # 启动入口
-src/plugins/chatbot/    # 运行时核心（49 个模块）
+src/plugins/chatbot/    # 运行时核心（50 个模块）
   core / chat_window / retrieval / routing / injection_registry
   memory_v2 / event_memory / daily_memory / session_memory / group_memory
   context_probe / vision / voice / bili_bridge / weibo_bridge / proactive
@@ -150,6 +160,7 @@ docs/                   # 6 份正文 + 历史存档区
 | V13.1 | 减少 V5 Turbo 开头语气词异常停顿，收窄重复认错文案清理。（11-29） |
 | V13.2 | 清理主回复开头外露的思考标记；表情包冷却时不引导模型发图；私聊点唱识别对明确邀约的简短同意，并区分回复文字和发送回执；语音遇英文字母回退文字。（12-02） |
 | V13.3 | 语音按句分段留出停顿；补拦混在回复正文里的模型草稿。（12-16） |
+| V13.4 | 动态优先 RSSHub，公开微博免手填 Cookie，直播独立轮询，保留置顶周表检测。（12-16） |
 
 ## 最后
 简单的调查问卷：https://v.wjx.cn/vm/txe5Gze.aspx# 

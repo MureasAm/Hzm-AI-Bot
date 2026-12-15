@@ -314,18 +314,11 @@ class TestFetchErrorMessages:
 
 
 class TestNoCookie:
-    async def test_no_cookie_skips_fetch_and_push(self, monkeypatch):
+    async def test_no_cookie_monitors_public_posts(self, monkeypatch):
         m = _make_monitor(uid="1", state={}, _primed=True)
         _patch(monkeypatch, m, cookie="")
-
-        async def _boom():
-            raise AssertionError("没 cookie 不该去拉微博")
-
-        monkeypatch.setattr(m, "_fetch_latest_post", _boom)
-        bot = FakeBot()
-        await m._check_posts(bot)
-        assert bot.sent == []
-        assert m._warned_no_cookie is True   # 只提示一次
+        await m._check_posts(FakeBot())
+        assert m.state["last_post_id"] == "p1"
 
     async def test_no_uid_skips_poll(self, monkeypatch):
         m = _make_monitor(uid="", state={}, _primed=True)

@@ -10,7 +10,7 @@
   正文为空、只有直播卡片；直播状态由 `_check_live` 单独播报，这类只记水位线。
 - **置顶周表**（2026-11-09）：置顶动态图集里的周表图换了（CDN 文件名哈希变）就推图；
   「本周周表已更新」公告也当一个触发信号，同一张图只推一次。
-- 动态走**公共接口**（buvid3/4 + WBI 签名），**不需要 SESSDATA**（2026-10-31 实测）；
+- 动态优先 RSSHub，备用和置顶周表走**公共接口**（buvid3/4 + WBI 签名），**不需要 SESSDATA**（2026-10-31 实测）；
   该接口对匿名请求**间歇性返回 `code=0 + 空列表`**（2026-11-04 实测约一半请求为空），
   且 **WBI 签名键过期同样返回空列表**——两种空无法区分，所以空列表时 buvid 和 WBI
   一起换、多试几次（实测单次成功 ~1/3–1/2，试 10 次失败率约 1–2%）。SESSDATA 只影响
@@ -37,7 +37,7 @@ from .bg import spawn
 from .constants import BILI_STATE_FILE
 from .proactive import compose_proactive, broadcast_proactive
 from .schedule_ocr import auto_update_schedule
-from . import _bridge_common
+from . import _bridge_common, _rsshub
 from .config import get_bili_uid, get_bili_sessdata, get_notify_whitelist, get_bili_interval
 
 LIVE_STATUS_API = "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
@@ -623,6 +623,7 @@ class BiliMonitor:
         # 直播/动态分开记：一个接口失败不该拖住另一个的实时监控。
         self._live_primed = False
         self._dynamic_primed = False
+        self._next_pin_check = 0.0
 
     @property
     def _primed(self) -> bool:
@@ -633,24 +634,26 @@ class BiliMonitor:
     def _primed(self, value: bool) -> None:
         self._live_primed = self._dynamic_primed = bool(value)
 
-    async def poll_once(self, bot) -> None:
+    async def poll_once(self, bot, source=None) -> None:
         if not self.uid:
             return
-        if not self._primed:
-            await self._prime()
-        if self._live_primed:
-            await self._check_live(bot)
-        if self._dynamic_primed:
-            await self._check_dynamic(bot)
+        if source is None:
+            await asyncio.gather(self.poll_once(bot, "live"), self.poll_once(bot, "dynamic"))
+            return
+        if source == "live":
+            if not self._live_primed:
+                await self._prime(source)
+            if self._live_primed:
+                await self._check_live(bot)
+        else:
+            baseline = None if self._dynamic_primed else await self._prime(source)
+            if self._dynamic_primed:
+                await self._check_dynamic(bot, baseline)
 
-    async def _prime(self) -> None:
-        """每次启动建基线：记录当前直播/动态状态，不推送"停机期间已发生"的事件。
-
-        基线是进程内一次性的（`_live_primed` / `_dynamic_primed`），每次 bot 启动都重新对齐。
-        **某一项拉取失败时不能把它标记为已建**：否则下一轮成功请求会把停机期间的事件
-        当新事件补推（2026-11-01 微博「快递到了」事故的同型 bug）。失败的部分下轮重试。
-        """
-        if not self._live_primed:
+    async def _prime(self, source=None) -> dict | None:
+        """两路各自建立启动基线，失败的那一路下轮重试，不补推停机事件。"""
+        dyn = None
+        if source != "dynamic" and not self._live_primed:
             try:
                 info = await self._fetch_live_status()
                 is_live = info["live_status"] == 1
@@ -663,7 +666,7 @@ class BiliMonitor:
                 self._live_primed = True
             except Exception as e:
                 print(f"⚠️ 基线-直播状态失败（下轮重试，本轮不检查）: {e}")
-        if not self._dynamic_primed:
+        if source != "live" and not self._dynamic_primed:
             try:
                 dyn = await self._fetch_latest_dynamic()
                 cur = dyn.get("id", "")
@@ -674,10 +677,7 @@ class BiliMonitor:
             except Exception as e:
                 print(f"⚠️ 基线-动态失败（下轮重试，本轮不检查）: {e}")
         _save_state(self.state)
-        if self._primed:
-            print("[B站] 已建立基线（对齐当前直播/动态状态），之后检测到新的开播/动态才会推送")
-        else:
-            print("[B站] 基线未完整建立：完成的部分正常监控，失败的部分下轮重试，不会补推停机事件")
+        return dyn  # 首轮复用，避免再次请求动态，仍检查置顶图集
 
     # ---- 开播 ----
 
@@ -744,12 +744,20 @@ class BiliMonitor:
     # ---- 动态 ----
 
     async def _fetch_latest_dynamic(self) -> dict:
-        """取最新一条动态（公共接口，无需 SESSDATA）。"""
-        return await fetch_latest_dynamic(self.uid)
-
-    async def _check_dynamic(self, bot) -> None:
         try:
-            dyn = await self._fetch_latest_dynamic()
+            dyn = await _rsshub.fetch(self.uid, bili=True)
+        except Exception as exc:
+            print(f"⚠️ B站 RSSHub 不可用（{type(exc).__name__}），回退原接口")
+            return await fetch_latest_dynamic(self.uid)
+        dyn["text"], dyn["emote_urls"], dyn["local_emotes"] = _parse_emotes(
+            dyn["text"], await _get_emote_map())
+        dyn["rsshub"] = True
+        return dyn
+
+    async def _check_dynamic(self, bot, dyn=None) -> None:
+        try:
+            if dyn is None:
+                dyn = await self._fetch_latest_dynamic()
         except Exception as e:
             print(f"⚠️ B站动态查询失败（忽略）: {e}")
             return
@@ -762,6 +770,11 @@ class BiliMonitor:
         is_week_announce = bool(is_new and is_week_table_announcement(dyn.get("text", "")))
         week_handled = False
         try:
+            # RSSHub 不保证包含置顶，也不提供可靠的置顶标记。旧接口回退时已有缓存。
+            if dyn.get("rsshub") and (is_week_announce or time.monotonic() >= self._next_pin_check):
+                if is_week_announce or _cached_dynamic_items(self.uid) is None:
+                    await asyncio.wait_for(_fetch_dynamic_items(self.uid, attempts=3), timeout=25)
+                self._next_pin_check = time.monotonic() + 300
             week_handled = await self._check_week_table(
                 bot, announcement=dyn if is_week_announce else None)
         except Exception as e:
@@ -1012,17 +1025,15 @@ class BiliMonitor:
 
 # ==================== 启动注册 ====================
 
-async def _monitor_loop() -> None:
-    monitor = BiliMonitor()
-    interval = get_bili_interval()
-    print(f"[B站] 监听启动: uid={monitor.uid}, 轮询间隔={interval}s（±随机抖动防风控）")
+async def _monitor_loop(monitor: BiliMonitor, source: str) -> None:
+    live = source == "live"
+    interval = get_bili_interval() if live else max(120, get_bili_interval())
+    print(f"[B站] {source} 监听启动: uid={monitor.uid}, 轮询间隔={interval}s")
     while True:
         try:
-            bot = get_bot()
-            await monitor.poll_once(bot)
+            await monitor.poll_once(get_bot(), source)
         except Exception as e:
-            print(f"⚠️ B站监听轮询异常（继续）: {e}")
-        # 随机抖动：固定间隔是典型机器人特征；B站用独立的 BILI_INTERVAL（默认 60s）
+            print(f"⚠️ B站 {source} 轮询异常（继续）: {e}")
         await asyncio.sleep(max(interval + random.uniform(-10, 10), 30))
 
 
@@ -1034,6 +1045,8 @@ try:
         if not get_bili_uid():
             print("⚠️ BILI_UID 未配置，跳过 B站直播/动态监听")
             return
-        spawn(_monitor_loop())
+        monitor = BiliMonitor()  # 共用原状态文件和同一个内存字典
+        spawn(_monitor_loop(monitor, "live"))
+        spawn(_monitor_loop(monitor, "dynamic"))
 except ValueError:
     pass

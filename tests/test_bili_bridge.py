@@ -591,7 +591,7 @@ class TestPrime:
         async def fake_check_live(bot):
             checked.append("live")
 
-        async def fake_check_dynamic(bot):
+        async def fake_check_dynamic(bot, dyn=None):
             checked.append("dynamic")
 
         monkeypatch.setattr(m, "_fetch_live_status", fail_live)
@@ -782,6 +782,11 @@ class TestRepostDynamicSkipped:
                     {"id_str": "9", "orig": {"id_str": "2"},
                      "modules": {"module_dynamic": {"desc": {"text": "看这个"}}}}]
         monkeypatch.setattr(bb, "_fetch_dynamic_items", _items)
+
+        async def _offline(*args, **kwargs):
+            raise TimeoutError
+
+        monkeypatch.setattr(bb._rsshub, "fetch", _offline)
         dyn = asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
             m._fetch_latest_dynamic())
         assert dyn["id"] == "9"                 # 置顶旧动态不能被当成最新

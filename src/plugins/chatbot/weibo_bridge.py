@@ -3,7 +3,7 @@
 启动时注册后台任务，周期性轮询灰泽满本人的微博账号，出现新微博就私聊广播给好友：
 - 能转成“她会主动说的那句话”时，**只发那句（语音优先），不推微博原文**（2026-10-23 用户定）；
   转不出来/不适合时才发结构化原文通知
-- 需要 WEIBO_UID（微博 UID）+ WEIBO_COOKIE（浏览器登录后的完整 Cookie，无登录会被微博风控挡 403/432）
+- WEIBO_UID 订阅公开微博；WEIBO_COOKIE 只用于原接口兜底
 - 去重状态 last_post_id 持久化到 data/weibo_state.json，重启不重复推送
 - 推送目标：灰泽满 QQ 号的所有好友（私聊），NOTIFY_FRIENDS_WHITELIST 可收窄为白名单
 所有外部调用失败都降级为日志，绝不让监听任务崩溃。
@@ -23,7 +23,7 @@ from nonebot import get_bot, get_driver
 from .bg import spawn
 from .constants import WEIBO_STATE_FILE
 from .proactive import compose_proactive, broadcast_proactive
-from . import _bridge_common
+from . import _bridge_common, _rsshub
 from .config import (get_weibo_uid, get_weibo_cookie, get_weibo_proxy,
                      get_notify_whitelist, get_push_interval)
 
@@ -160,7 +160,6 @@ class WeiboMonitor:
     def __init__(self):
         self.uid = get_weibo_uid()
         self.state = _load_state()
-        self._warned_no_cookie = False
         self._last_err_warn = 0.0   # 错误/失效提示节流用（时间戳）
         # 基线是否已建（进程内标志，不持久化——每次启动重新对齐，
         # 避免停机期间的新微博在重启后被当新事件推送）
@@ -173,8 +172,8 @@ class WeiboMonitor:
             # 基线没建立成功就**不检查事件**：否则下一轮会把停机期间的最新微博
             # 当成新微博推给所有好友（2026-11-01 实测：重启后把 10-30 17:24 的
             # 「快递到了🐤可爱捏」广播了）。失败就留到下一轮重试基线。
-            if not await self._prime():
-                return
+            await self._prime()
+            return
         await self._check_posts(bot)
 
     async def _prime(self) -> bool:
@@ -203,6 +202,12 @@ class WeiboMonitor:
 
         瞬断（DNS/网络）自动等 5 秒重试一次；响应非 JSON 给明确提示（风控/cookie 失效）。
         """
+        try:
+            return await _rsshub.fetch(self.uid, bili=False)
+        except Exception as exc:
+            if not get_weibo_cookie():
+                raise RuntimeError(f"微博 RSSHub 不可用（{type(exc).__name__}），下轮重试") from exc
+            print(f"⚠️ 微博 RSSHub 不可用（{type(exc).__name__}），回退原接口")
         last = None
         for attempt in range(2):
             try:
@@ -271,7 +276,7 @@ class WeiboMonitor:
             # 别断言"该 UID 暂无微博"——实测更常见的是**被风控限流时返回空列表**
             # （cookie 只是部分有效时也这样），把它说成"没有微博"会把人带到错误方向。
             raise RuntimeError("微博接口返回了空列表（多半是风控限流；也可能是该 UID 当前无可见微博）")
-        item = lst[0]
+        item = max(lst, key=lambda row: int(row.get("id") or 0))
         mid = str(item.get("id", "") or "")
         mblogid = str(item.get("mblogid", "") or "") or _mid_to_bid(mid)
         url = f"https://weibo.com/{self.uid}/{mblogid}" if mblogid else f"https://weibo.com/u/{self.uid}"
@@ -285,11 +290,6 @@ class WeiboMonitor:
         }
 
     async def _check_posts(self, bot) -> None:
-        if not get_weibo_cookie():
-            if not self._warned_no_cookie:
-                print("⚠️ WEIBO_COOKIE 未配置，微博监控关闭。配置后下次轮询即生效。")
-                self._warned_no_cookie = True
-            return
         try:
             post = await self._fetch_latest_post()
         except Exception as e:
@@ -386,24 +386,10 @@ class WeiboMonitor:
 
 # ==================== 启动注册 ====================
 
-async def _log_egress_ip() -> None:
-    """启动时打印微博请求的实际出口 IP，方便和浏览器对照（不一致会掉登录态）。"""
-    proxy = get_weibo_proxy()
-    try:
-        async with httpx.AsyncClient(timeout=6.0, proxy=proxy or None,
-                                     trust_env=False) as c:
-            resp = await c.get("https://ifconfig.me/ip")
-        print(f"[微博] 当前出口 IP: {resp.text.strip()[:64]}")
-    except Exception as e:
-        print(f"⚠️ 微博出口 IP 查询失败（不影响监听）: {str(e)[:80]}")
-
-
 async def _monitor_loop() -> None:
     monitor = WeiboMonitor()
-    interval = get_push_interval()
+    interval = max(120, get_push_interval())
     print(f"[微博] 监听启动: uid={monitor.uid}, 轮询间隔={interval}s（±随机抖动防风控）")
-    print(f"[微博] 请求出口: {get_weibo_proxy() or '直连'}（WEIBO_PROXY 可固定；trust_env=False）")
-    await _log_egress_ip()
     while True:
         try:
             bot = get_bot()
