@@ -1,5 +1,6 @@
 """RSSHub 与平台原接口共用水位线，测试不访问外网或真实状态。"""
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -106,6 +107,40 @@ async def test_refresh_pin_even_if_feed_unchanged(monkeypatch):
     assert m.state["pinned_pic_hashes"] == ["week"]
     fetch.assert_awaited_once()
     m._push.assert_not_called()
+
+
+async def test_pin_timeout_does_not_delay_the_next_rsshub_post(monkeypatch):
+    m = bb.BiliMonitor()
+    m.uid = "1"
+    m._push = AsyncMock()
+    m._check_week_table = AsyncMock(return_value=True)
+    now = [0]
+    monkeypatch.setattr(bb, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    refresh = AsyncMock(side_effect=[TimeoutError(), None])
+    monkeypatch.setattr(bb, "_fetch_dynamic_items", refresh)
+
+    async def poll(key, text):
+        post = rss.parse_latest([bili(key, text)], "1", True)
+        await m._check_dynamic(None, dict(post, rsshub=True))
+
+    await poll(10, "第一条普通动态")
+    assert m._push.await_count == 1
+    assert m.state["last_dynamic_id"] == "10"
+
+    now[0] = 120
+    await poll(11, "第二条普通动态")
+    refresh.assert_awaited_once_with("1", attempts=3)
+    assert m._push.await_count == 2
+    assert m.state["last_dynamic_id"] == "11"
+
+    now[0] = 240
+    await poll(12, "本周周表已更新")
+    assert refresh.await_count == 2
+    assert m._check_week_table.await_args.kwargs["announcement"]["id"] == "12"
+    assert m.state["last_dynamic_id"] == "12"
+    await poll(12, "本周周表已更新")
+    assert refresh.await_count == 2
+    assert m._push.await_count == 2
 
 
 async def test_bili_fallback_and_recovery(monkeypatch):

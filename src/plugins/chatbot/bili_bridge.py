@@ -772,9 +772,12 @@ class BiliMonitor:
         try:
             # RSSHub 不保证包含置顶，也不提供可靠的置顶标记。旧接口回退时已有缓存。
             if dyn.get("rsshub") and (is_week_announce or time.monotonic() >= self._next_pin_check):
-                if is_week_announce or _cached_dynamic_items(self.uid) is None:
-                    await asyncio.wait_for(_fetch_dynamic_items(self.uid, attempts=3), timeout=25)
-                self._next_pin_check = time.monotonic() + 300
+                try:
+                    if is_week_announce or _cached_dynamic_items(self.uid) is None:
+                        await asyncio.wait_for(_fetch_dynamic_items(self.uid, attempts=3), timeout=25)
+                finally:
+                    # 超时也记下次检查时间；新周表公告仍可立即刷新。
+                    self._next_pin_check = time.monotonic() + 300
             week_handled = await self._check_week_table(
                 bot, announcement=dyn if is_week_announce else None)
         except Exception as e:
