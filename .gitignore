@@ -254,3 +254,16 @@ video/
 /data/self_speech_cache.json
 /data/sticker_group_vectors.json
 /data/wiki_cache.json
+
+# 本地运行数据、素材工作区和发布之外的工作文件（不移动实际存储位置）
+/data/
+/.remotion/
+/assets/streams/
+/assets/art/
+/assets/img/1.png
+/assets/img/chat_demo.png
+/assets/img/readme_chat.png
+/1.png
+/index.html
+/.env.*
+!/.env.dev

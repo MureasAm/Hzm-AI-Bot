@@ -60,7 +60,8 @@ def _rotate(path: Path) -> None:
 
 def _file_for(session: str) -> Path:
     """某个会话的记录文件。id 只可能是 QQ 号/群号，仍然过滤一遍防路径穿越。"""
-    return LOG_DIR / f"{re.sub(r'[^\w.-]', '_', str(session))}.jsonl"
+    name = re.sub(r"[^\w.-]", "_", str(session))
+    return LOG_DIR / f"{name}.jsonl"
 
 
 _migrated = False

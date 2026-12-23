@@ -449,3 +449,37 @@ async def test_two_turn_song_offer_uses_the_actual_delivery_and_real_history(
     played = [part for turn in reply_evidence.recall_turns(user, terms=[chosen])
               for part in turn['parts'] if part['modality'] == 'song']
     assert len(played) == 1 and f'《{chosen}》' in played[0]['text']
+
+
+@pytest.mark.parametrize('body,expected', [
+    ('来个小幸运', True),
+    ('小幸运来一个', True),
+    ('唱个小幸运', True),
+    ('来首安静', True),
+    ('这是什么东西', False),
+    ('我最近挺喜欢小幸运的', True),
+])
+def test_song_gate_recognizes_a_title_inside_a_natural_sentence(body, expected):
+    catalog = {title: Song(title, Path('clip.wav'), None) for title in ('小幸运', '安静', '东西', '你')}
+    assert song_requests.may_request_song(body, catalog, '唱就唱嘛，哼') is expected
+
+
+def test_song_classifier_title_backfilled_as_the_whole_sentence_still_resolves():
+    catalog = {'小幸运': Song('小幸运', Path('clip.wav'), Path('full.m4a'))}
+    note, options = song_requests.plan_song({'mode': 'clip', 'title': '来个小幸运'}, catalog, '')
+    assert options['1'].title == '小幸运'
+    assert '小幸运' in note and '没收录' not in note
+    other, no_options = song_requests.plan_song({'mode': 'other_part', 'title': '来个小幸运'}, catalog, '')
+    assert not no_options and '小幸运' in other and '没有可发编号' in other
+
+def test_ordinal_never_switches_to_a_compatible_title_after_catalog_change():
+    original = Song("Moon Light", Path("moon.wav"), None)
+    other = Song("MoonLight", Path("other.wav"), None)
+    star = Song("Test Star", Path("star.wav"), None)
+    catalog = {song_requests.song_key(s.title): s for s in (other, star)}
+    displayed = "换一首？《Moon Light》、《Test Star》"
+    assert song_requests.confirmed_choice(0, catalog, displayed) is None
+    assert song_requests.confirmed_choice(1, catalog, displayed) == {"mode": "clip", "title": star.title}
+    assert song_requests.find_song("Moon Light", catalog) == other  # typed titles still accept unique aliases
+    assert song_requests.confirmed_choice(0, {song_requests.song_key(original.title): original}, displayed) == {
+        "mode": "clip", "title": original.title}

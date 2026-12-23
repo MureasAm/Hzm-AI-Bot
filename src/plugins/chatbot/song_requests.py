@@ -67,11 +67,42 @@ def may_request_song(text: str, catalog: dict[str, Song], previous_reply: str, *
         return False
     if _HINT.search(text) or find_song(text.strip("《》"), catalog) is not None:
         return True
+    # 歌名夹在自然句子里（"来个小幸运"）时 find_song 的整段等值匹配过不了；
+    # 少了这一步，L3 看不到点歌判定，主回复想唱却没有编号可用，只能编回执。
+    if mentioned_song(text, catalog) is not None:
+        return True
     if gap_seconds is not None and gap_seconds > OFFER_MAX_AGE:
         return False
     return bool(_FOLLOWUP.search(previous_reply) or (
         _SHORT_ACCEPTANCE.fullmatch(text) and _SINGING_OFFER.search(previous_reply)
     ))
+
+
+# 两字歌名太常见（"东西""安静"），只有旁边带点歌语气才算点到它。
+# 三字以上按整段包含判断；单字歌名（曲库里有《你》）一律不认，否则每句话都中点歌。
+_TITLE_MIN_LEN = 2
+_TITLE_CUE = re.compile(r"唱|听|放|换|首|段|《|「|“|\"")
+_LONG_TITLE_MIN_LEN = 3
+
+
+def mentioned_song(text: str, catalog: dict[str, Song]) -> Song | None:
+    """句子里夹着的曲库歌名（"来个小幸运"）→ 对应录音；没有则 None。
+
+    只用于**把消息送进 L3 点歌判定**和解析 L3 回填的歌名，不直接授权发送。
+    """
+    compact = _compatible_title(text)
+    if not compact:
+        return None
+    cue = bool(_TITLE_CUE.search(compact))
+    candidates = []
+    for key, song in catalog.items():
+        title = _compatible_title(song.title or key)
+        if len(title) < _TITLE_MIN_LEN or title not in compact:
+            continue
+        if len(title) < _LONG_TITLE_MIN_LEN and not cue:
+            continue
+        candidates.append((len(title), song))
+    return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
 def find_song(title: str, catalog: dict[str, Song]) -> Song | None:
@@ -127,20 +158,30 @@ def _offer_heading(mode: str, *, as_file: bool) -> str:
     return "要发哪首完整版文件？" if as_file else "要听哪首完整版？"
 
 
-def read_song_offer(text: str, catalog: dict[str, Song]) -> SongOffer | None:
-    """解析一份能按实发顺序选的名单，逐项验证所承诺的版本。"""
+def _offer_labels(text: str):
+    """仅提取实发名单的标签，不依赖当前曲库。"""
     match = _OFFER.search(text)
     if match is None:
         return None
     tail = text[match.end():].strip()
     quoted = _QUOTED_TITLE.findall(tail)
     unquoted = _QUOTED_TITLE.sub("", tail)
-    if quoted and not _OFFER_SEPARATOR.sub("", unquoted).strip(" \t\r\n。！!？?～~"):
+    all_quoted = bool(quoted and not _OFFER_SEPARATOR.sub("", unquoted).strip(" \t\r\n。！!？?～~"))
+    if all_quoted:
         labels = [next(group for group in item if group) for item in quoted]
     else:
         labels = [part.strip() for part in _OFFER_SEPARATOR.split(tail) if part.strip()]
     if not 1 <= len(labels) <= 3:
         return None
+    return match, labels, all_quoted
+
+
+def read_song_offer(text: str, catalog: dict[str, Song]) -> SongOffer | None:
+    """逐项验证生成的备选名单，再用真实曲名展示。"""
+    parsed = _offer_labels(text)
+    if parsed is None:
+        return None
+    match, labels, _ = parsed
     mode = "full" if match["full"] else "clip"
     titles = []
     for i, label in enumerate(labels):
@@ -161,11 +202,32 @@ def read_song_offer(text: str, catalog: dict[str, Song]) -> SongOffer | None:
 
 def confirmed_choice(index: int, catalog: dict[str, Song], previous_reply: str) -> dict | None:
     """按上一轮实发名单的顺序承接明确序号。"""
-    offer = read_song_offer(previous_reply, catalog) if index >= 0 else None
-    if offer is None or index >= len(offer.titles):
+    parsed = _offer_labels(previous_reply) if index >= 0 else None
+    if parsed is None:
         return None
-    request = {"mode": offer.mode, "title": offer.titles[index]}
-    if offer.as_file:
+    match, labels, all_quoted = parsed
+    # 旧版未规范展示的名单没有稳定键；保持原来的整份校验和兼容匹配。
+    # 只有系统规范化后的全书名号名单才可按展示曲名精确定位，独立检查所选项。
+    if not all_quoted:
+        offer = read_song_offer(previous_reply, catalog)
+        if offer is None or index >= len(offer.titles):
+            return None
+        request = {"mode": offer.mode, "title": offer.titles[index]}
+        if offer.as_file:
+            request["as_file"] = True
+        return request
+    labels = [label.strip(' \t\r\n"“”《》') for label in labels]
+    if index >= len(labels) or any(not label for label in labels):
+        return None
+    if len({song_key(label) for label in labels}) != len(labels):
+        return None
+    label = labels[index]
+    song = catalog.get(song_key(label))
+    mode = "full" if match["full"] else "clip"
+    if song is None or getattr(song, mode) is None:
+        return None
+    request = {"mode": mode, "title": song.title}
+    if match["file"]:
         request["as_file"] = True
     return request
 
@@ -216,7 +278,7 @@ def plan_song(request: dict, catalog: dict[str, Song],
             return inj.T("actions", "song_which"), {}
         mode = "full"
     if mode == "other_part":
-        song = find_song(title or recent, catalog)
+        song = find_song(title or recent, catalog) or mentioned_song(title or recent, catalog)
         if song and (song.clip or song.full):
             return inj.T("actions", "song_other_part", title=_display(song.title),
                          available=_display_available(song)), {}
@@ -227,6 +289,9 @@ def plan_song(request: dict, catalog: dict[str, Song],
     format_name = "完整版" if variant == "full" else "经典两句"
     available = [s for s in catalog.values() if getattr(s, variant)]
     song = find_song(title, catalog) if title else None
+    if song is None and title:
+        # L3 回填的 title 可能是用户原句（"来个小幸运"），按句内歌名再认一次。
+        song = mentioned_song(title, catalog)
     if mode == "another" and recent:
         available = [s for s in available if song_key(s.title) != song_key(recent)]
         if song is not None and song_key(song.title) == song_key(recent):

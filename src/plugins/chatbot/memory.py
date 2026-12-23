@@ -55,7 +55,8 @@ _migrated = False
 
 def _file_for(user_id: str) -> Path:
     """某个会话的历史文件。id 只可能是 QQ 号/群号，仍然过滤一遍防路径穿越。"""
-    return MEMORY_DIR / f"{re.sub(r'[^\w.-]', '_', str(user_id))}.json"
+    name = re.sub(r"[^\w.-]", "_", str(user_id))
+    return MEMORY_DIR / f"{name}.json"
 
 
 def _read_json(path: Path):
