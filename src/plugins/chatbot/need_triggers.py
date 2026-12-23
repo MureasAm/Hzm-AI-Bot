@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from . import context_probe, daily_memory
+from . import addressing, context_probe, daily_memory, memory_grounding
 from .constants import AT_SELF_MARK
 
 _WEATHER_RE = re.compile(
@@ -26,6 +26,12 @@ _WEATHER_RE = re.compile(
 )
 _TODAY_RE = re.compile(r"(我今天|我早上|我中午|我晚上|我今天干嘛|我今天干啥|吃了什么|干啥了|做了什么)")
 _CALENDAR_RE = re.compile(r"农历|初几|节气|什么日子")
+_YEAR_RE = re.compile(r"前年|去年|今年|明年|后年|(?:现在|当前|今天)(?:是)?(?:哪年|哪一年|几几年|多少年|20\d\d年)")
+_YEAR_QUESTION = re.compile(
+    r"\s*(?:请问|那|所以)?(?:现在|当前|今天|前年|去年|今年|明年|后年)"
+    r"(?:到底|应该)?(?:是|是不是|不是)?(?:哪年|哪一年|几几年|多少年|20\d\d年?)"
+    r"[吗么吧呢啊呀了？?！!，,。\s]*(?:有什么问题|对吗|对吧|没错吧)?[？?。\s]*"
+)
 _CLOCK_PLACE = r"(?:你(?:那边|那里|那儿|那)|我(?:这边|这里|这儿|这)|国内|北京|墨尔本|澳洲)(?:当地)?(?:时间)?"
 _CLOCK_QUESTION_RE = re.compile(
     r"(?:^|[，,。！？!?；;：:\n])\s*(?:(?:请问|问一下|告诉我|帮我看看)\s*)?"
@@ -62,6 +68,11 @@ def _weather_subject(msg: str) -> str:
     return ""
 
 
+def asks_calendar_year(msg: str) -> bool:
+    """仅日历换算由本地回答。带公开事件的年份问题仍可查资料。"""
+    return bool(_YEAR_QUESTION.fullmatch((msg or "").replace(AT_SELF_MARK, "")))
+
+
 def asks_current_time(msg: str) -> bool:
     """识别问此刻钟点的句子，包括「几点？」和带地点的问法。"""
     return bool(_CLOCK_QUESTION_RE.search((msg or "").replace(AT_SELF_MARK, "")))
@@ -79,6 +90,8 @@ def requests_for(msg: str) -> list[dict]:
                     "query": "用户今天的日常事件"})
     if asks_current_time(m) or _CALENDAR_RE.search(m):
         out.append({"kind": "perception", "when": "now", "query": "现在几点、农历日期"})
+    if _YEAR_RE.search(m) or asks_calendar_year(m):
+        out.append({"kind": "year", "when": "now", "query": "北京时间对应的公历年份"})
     return out
 
 
@@ -107,12 +120,17 @@ async def prefetch(*, user_id: str, msg: str, store, user_city: str,
                     lines.append(text)
             elif kind == "daily":
                 entries = daily_memory.recall_items(user_id)
+                denied = memory_grounding.unique_denials(
+                    entries, "text", addressing.denied_topics(msg) | addressing.denied_current_topics(msg))
+                entries = [e for e in entries if e not in denied]
                 body = "；".join(
                     daily_memory.render_entry(e, now=now or datetime.now())
                     for e in entries[:4]
                 )
                 if body:
                     lines.append(f"今天：{body}")
+            elif kind == "year":
+                lines.insert(0, "按北京时间，" + context_probe.calendar_years(now))
             elif kind == "perception":
                 text = context_probe.perception_now(now=now)
                 if text:
@@ -129,4 +147,4 @@ async def prefetch(*, user_id: str, msg: str, store, user_city: str,
     return f"{head}{body}{tail}", lines
 
 
-__all__ = ["requests_for", "prefetch", "place_from_text", "asks_current_time"]
+__all__ = ["requests_for", "prefetch", "place_from_text", "asks_current_time", "asks_calendar_year"]

@@ -24,11 +24,11 @@ import hashlib
 import json
 import re
 import threading
-import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import memory_lifecycle as lifecycle
 from .constants import PROJECT_ROOT
 from .llm_json import parse_json_object, selected_indices
 from .rag import cosine_similarity, embed_query
@@ -153,10 +153,8 @@ def _valid_event(raw: dict, now: datetime) -> dict | None:
         confidence = max(0.0, min(float(raw.get("confidence") or 0.8), 1.0))
     except (TypeError, ValueError):
         confidence = 0.8
-    expires = _iso(raw.get("expires_at"))
-    if expires is not None and expires <= now:
-        return None
-    return {
+    expires = lifecycle.local_time(raw.get("expires_at"))
+    event = {
         "date": _date_text(raw.get("date")),
         "subject": subject,
         "source": source,
@@ -167,6 +165,11 @@ def _valid_event(raw: dict, now: datetime) -> dict | None:
         "confidence": confidence,
         "expires_at": expires.isoformat() if expires else "",
     }
+    # 已核验的日期只用于计算，事件库不再复制一份用户原话。
+    timed = dict(event, source={"evidence_quote": raw.get("evidence_quote")})
+    if end := lifecycle.deadline(timed, now=now):
+        event["expires_at"] = end.isoformat()
+    return event
 
 
 def _event_id(user_id: str, event: dict) -> str:
@@ -204,13 +207,13 @@ def _save_events(user_id: str, events: list[dict]) -> None:
     _save(_keywords_file(user_id), {"entities": kw})
 
 
-def recent_summary(user_id: str, limit: int = 8) -> str:
+def recent_summary(user_id: str, limit: int = 8, *, now: datetime | None = None) -> str:
     """给提取提示词看：已记过的事件，方便判断“更新同一条”还是“新事件”。"""
-    events = _active_events(user_id)[:limit]
+    events = _active_events(user_id, now=now)[:limit]
     if not events:
         return "（还没有记过事件）"
     return "\n".join(
-        f"- {e['id']} | {e.get('date', '')} | {_STATUS_ZH.get(e.get('status'), '')} | {e.get('what', '')}"
+        f"- {e['id']} | {e.get('date', '')} | {_STATUS_ZH.get(e.get('status'), '')} | {lifecycle.display(e)}"
         for e in events
     )
 
@@ -246,7 +249,14 @@ def add_events(user_id: str, events: list[dict], *, source: dict | None = None,
                 continue
             update_of = str(raw.get("update_of") or "").strip()
             target = by_id.get(update_of)
-            if target is not None and target.get("type") == event["type"] and _same_entity(target, event) \
+            # 同一条 QQ 消息重试、或旧轮延迟返回，不允许更新观察时间或把计划顺延一天。
+            prior = target or by_id.get(_event_id(user_id, event))
+            if prior and not prior.get("retracted_at"):
+                previous = lifecycle.observed(prior)
+                if ((turn_id and turn_id == prior.get("turn_id"))
+                        or (previous and previous > lifecycle.local_time(now))):
+                    continue
+            if target is not None and not target.get("retracted_at") and target.get("type") == event["type"] and _same_entity(target, event) \
                     and _near_in_time(target.get("date", ""), event["date"]):
                 _append_history(target, now)
                 for key in ("date", "subject", "source", "what", "status", "type",
@@ -267,6 +277,15 @@ def add_events(user_id: str, events: list[dict], *, source: dict | None = None,
                 event["turn_id"] = turn_id
             # 完全重复只更新同一条。新回执可以为同一事件补上另一轮原话。
             dup = by_id.get(event["id"])
+            if dup and dup.get("retracted_at"):
+                if now.isoformat() <= dup["retracted_at"]:
+                    continue
+                # Later independent confirmation starts a new observation without reviving bad evidence.
+                event["history"] = dup.get("history", [])
+                dup.clear()
+                dup.update(event)
+                accepted.append(dup)
+                continue
             if dup is not None:
                 # 事件更新后仍保留旧 ID。旧说法重现时，不能把它挂到更新后的描述上。
                 same_observation = all(dup.get(key) == event[key]
@@ -275,7 +294,9 @@ def add_events(user_id: str, events: list[dict], *, source: dict | None = None,
                     if dup.get("turn_id"):
                         _append_history(dup, now)
                     dup["turn_id"] = turn_id
-                dup["last_observed_at"] = now.isoformat()
+                if same_observation:
+                    dup["last_observed_at"] = now.isoformat()
+                    dup["expires_at"] = event["expires_at"]
                 accepted.append(dup)
                 continue
             stored.append(event)
@@ -285,14 +306,35 @@ def add_events(user_id: str, events: list[dict], *, source: dict | None = None,
     return accepted
 
 
+def retract(user_id: str, topics: set[str], observed: datetime) -> None:
+    """Leave ended events, other speakers and earlier versions of a corrected event intact."""
+    from .memory_grounding import unique_denials
+    with _LOCK:
+        stored = _load_events(user_id)
+        eligible = [e for e in stored if not e.get("retracted_at")
+                    and e.get("subject") == "user" and e.get("source") == "user_told"
+                    and e.get("status") in {"ongoing", "planned"}
+                    and e.get("last_observed_at", "") <= observed.isoformat()
+                    and _is_active(e, observed)]
+        denied = unique_denials(eligible, "what", topics)
+        if not denied:
+            return
+        for event in denied:
+            event["retracted_at"] = observed.isoformat()
+        _save_events(user_id, stored)
+
+
+def _is_active(event: dict, now: datetime) -> bool:
+    end = lifecycle.deadline(event)
+    return not event.get("retracted_at") and (end is None or end > lifecycle.local_time(now))
+
+
 def _active_events(user_id: str, now: datetime | None = None) -> list[dict]:
     now = now or datetime.now()
     out = []
     for e in _load_events(user_id):
-        exp = _iso(e.get("expires_at"))
-        if exp is not None and exp <= now:
-            continue
-        out.append(e)
+        if _is_active(e, now):
+            out.append(e)
     out.sort(key=lambda e: (e.get("last_observed_at") or "", e.get("date") or ""), reverse=True)
     return out
 
@@ -332,34 +374,45 @@ def _overlap(a: str, b: str) -> float:
     return len(A & B) / min(len(A), len(B)) if A and B else 0.0
 
 
-def history_references(user_id: str, topic: str, *, limit: int = 3) -> list[dict]:
+def history_references(user_id: str, topic: str, *, limit: int = 3, now: datetime | None = None,
+                       include_expired: bool = False) -> list[dict]:
     """按话题查同一私聊的事件来源。已结束和过期版本也可用于回顾。"""
     user_id = str(user_id)
     topic = (topic or "").strip().casefold()
     if limit <= 0 or not topic or not _RECALL_USER_ID.fullmatch(user_id):
         return []
     candidates = []
+    now = now or datetime.now()
     for event in _load_events(user_id):
         if not isinstance(event, dict):
             continue
         history = (event.get("history") or [])[-_MAX_HISTORY_REFERENCES:]
-        for observed in (event, *reversed(history)):
+        versions = [] if event.get("retracted_at") else [event]
+        for observed in (*versions, *reversed(history)):
             if not isinstance(observed, dict):
                 continue
             turn_id = observed.get("turn_id")
             text = str(observed.get("what") or "")
-            if not isinstance(turn_id, str) or not _TURN_ID.fullmatch(turn_id) or not text:
+            expired = include_expired and observed is event and not _is_active(event, now)
+            if not isinstance(turn_id, str) or not _TURN_ID.fullmatch(turn_id):
+                if not expired or event.get("source") != "user_told":
+                    continue
+                turn_id = ""
+            if not text:
                 continue
             entity_match = any(entity.casefold() in topic for entity in observed.get("entities") or [])
             overlap = _overlap(topic, text.casefold())
             if not entity_match and overlap < 0.35:
                 continue
             timestamp = observed.get("observed_at") or observed.get("last_observed_at") or ""
-            candidates.append((int(entity_match) + overlap, timestamp, turn_id, text))
+            candidates.append((int(entity_match) + overlap, timestamp, turn_id, text, expired))
     candidates.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
     result = {}
-    for _, _, turn_id, text in candidates:
-        result.setdefault(turn_id, {"turn_id": turn_id, "text": text})
+    for _, timestamp, turn_id, text, expired in candidates:
+        item = {"turn_id": turn_id, "text": text}
+        if expired:
+            item.update(expired=True, observed_at=timestamp)
+        result.setdefault(turn_id or (timestamp, text), item)
         if len(result) >= limit:
             break
     return list(result.values())
@@ -367,6 +420,7 @@ def history_references(user_id: str, topic: str, *, limit: int = 3) -> list[dict
 
 async def retrieve(user_id: str, query: str, *, entities=None, explicit: bool = False,
                    zhipu_client=None, judge_client=None, judge_model: str | None = None,
+                   query_embedding: tuple[str, list[float]] | None = None,
                    limit: int | None = None, now: datetime | None = None,
                    avoid_text: str = "", context: RetrievalContext | None = None) -> list[dict]:
     """实体和向量只召回候选；有上下文时统一确认是否需要注入，最多 2 条。
@@ -389,8 +443,9 @@ async def retrieve(user_id: str, query: str, *, entities=None, explicit: bool = 
         wants += _norm_entities(context.entities)
     scored: list[tuple[float, dict, bool]] = []
     vectors = (_load(_vectors_file(user_id), {"items": {}}) or {}).get("items") or {}
-    qvec = None
-    if zhipu_client is not None and vectors:
+    # 与公共检索共用同一个客户端和向量模型。首次失败或查询不同仍独立取向量。
+    qvec = query_embedding[1] if query_embedding and query_embedding[0] == query else None
+    if not qvec and zhipu_client is not None and vectors:
         try:
             qvec = await embed_query(zhipu_client, query)
         except Exception:
@@ -482,7 +537,7 @@ def render_event(e: dict) -> str:
                 f"{_SOURCE_ZH.get(e.get('source'), '')}] 旧记录曾称：{e.get('what', '')}"
                 "（当前对话已否认或纠正，不能当作当前事实）")
     return (f"[{e.get('date') or '日期未知'} | {_STATUS_ZH.get(e.get('status'), '')} | "
-            f"{_SOURCE_ZH.get(e.get('source'), '')}] {e.get('what', '')}")
+            f"{_SOURCE_ZH.get(e.get('source'), '')}] {lifecycle.display(e)}")
 
 
 def render_context(events: list[dict]) -> str:

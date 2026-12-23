@@ -1,9 +1,4 @@
-"""bili/weibo 两个推送桥的公共小件（消重复）。
-
-状态读写、图片下载逻辑两边曾各抄一份，这里收敛成一个实现。
-cookie 会话策略刻意不同（B站塞 Header / 微博用 httpx cookie jar 续期），不在此统一——
-那是有注释解释的差异，不是重复。
-"""
+"""B站和微博共用的状态、好友广播与图片下载。各平台独立维护鉴权和轮询。"""
 import asyncio
 import json
 import re
@@ -85,6 +80,30 @@ def save_state_file(path: Path, state: dict) -> None:
         path.write_text(json.dumps(state, ensure_ascii=False, indent=2), "utf-8")
     except OSError as e:
         print(f"⚠️ 状态写入失败: {e}")
+
+
+async def refresh_friends(bot, state: dict, source: str) -> list[dict]:
+    """每次推送前重取好友，确保刚添加的好友也能收到。"""
+    friends = [{"user_id": f["user_id"]} for f in await bot.get_friend_list() if f.get("user_id")]
+    ids = [f["user_id"] for f in friends]
+    print(f"[{source}] 当前好友 {len(ids)} 人: {ids[:20]}{'…' if len(ids) > 20 else ''}")
+    state["friends"] = friends
+    state["friends_ts"] = time.time()
+    return friends
+
+
+async def push_to_friends(bot, friends: list[dict], content: str, *, source: str, whitelist,
+                          broadcast, image_paths: list | None, record: bool, voice: bool) -> bool:
+    """过滤白名单后一次广播。只要有一人收到文字或语音就算投递成功。"""
+    targets = [f["user_id"] for f in friends if not whitelist or str(f.get("user_id")) in whitelist]
+    if not targets:
+        print(f"[{source}] 无推送目标（好友为空或白名单过滤后为空）")
+        return False
+    stats = await broadcast(bot, targets, content, image_paths=image_paths, voice=voice, record=record)
+    delivered = stats["voice"] + stats["text"]
+    mode = "语音/文字" if voice else "文字"
+    print(f"[{source}] 已推送 {delivered}/{len(targets)} 位好友（{mode}）")
+    return delivered > 0
 
 
 async def download_image_to_tmp(url: str, prefix: str) -> Path:

@@ -30,6 +30,7 @@
 import asyncio
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
@@ -37,14 +38,15 @@ from . import reply_evidence
 from .constants import THINKING_DISABLED
 from .config import (
     log_cache_usage, _get_clients, _get_model_name, extract_chat_content,
-    parse_json_block, set_llm_route, get_vision_client,
+    parse_json_block, set_llm_route, get_vision_client, get_flag,
     aux_clients_or, aux_model,   # 辅助链（2026-10-29）
     _get_reply_clients, _get_reply_model, reply_enabled,   # 主回复专用链（2026-11-14）
 )
 from .reply_style import planning_leak_reason
-from .core import gather_retrieval, build_message_list
+from .core import gather_retrieval, build_message_list, user_address_name, user_state_card
 from .memory import append_bot_message
 from ._bridge_common import to_memory_line
+from . import repeat_guard
 from .vision import describe_image_bytes
 from .term_hints import terms_hint_block
 
@@ -142,71 +144,75 @@ _REFERS_TO_IMAGE_RE = re.compile(r"⬇|⬆|👇|👆|↓|↑|图里|图片里|�
 # 现在写成：**说不清的那个词只丢它自己，确认得了的部分照常说**（哪怕只剩一句道别）；
 # 并且明说**含糊不构成 NULL 的理由**——第一版没写这句，模型把整条判成不适合、直接不发。
 # 实测（gemini-2.5-lite，6 条 × 3 次）：那条原文 3/3 只说了道晚安、一个"星露谷"都没提。
-PROACTIVE_PROMPT = """你刚在网上发了一条内容。现在要**把这条内容讲给绿冻听**——用你平时在私聊里
-跟他说话的口气，把它说一遍。写出你会说的那一句。
+# ⚠️ **两层转换：粉丝视角理解公开动态 → 人设转成私聊告诉绿冻**（2026-12-24 瘦身重整）：
+# 旧版提示词堆了十几条规则（每条都来自真实翻车），2026-12-24 用户提出"太臃肿、被限制住"，
+# 经真实动态多轮对照（10 条 × 3 次）后收敛成这一版：
+#   · 先以直播间粉丝的视角判断动态类型（直播通知 / 生活分享 / 晚安状态），理解她想让大家知道什么；
+#   · 再用人设转成私聊里告诉绿冻的一句话；
+#   · 原文没写的不补；信息不足（如「写完了…终于写完了…」）时允许照抄原文或输出 NULL，不硬编具体事；
+#   · 禁止第三人称播报、时间换算、平台词、配图混讲等仍各保留一句。
+# 历史教训（别再退回）：
+#   · 2026-10-14：往 prompt 写"正例"会被逐字抄（见上面注释）。
+#   · 2026-10-11：「10分钟后来玩」被换算成「十点后」。
+#   · 2026-12-17：「明天。。再见。。」被续写成「明天再聊啦，灰泽满这会儿先不说了。」
+#     ——把公开动态当成对绿冻说的私聊台词；所以有了开头的"粉丝视角 + 公开动态"框定。
+#   · 2026-12-24：「写完了…终于写完了…」被编成「《乌色月》的稿子」——信息不足宁可照抄/NULL。
+#   · 2026-12-24 复测：「日记碎片+1…」只丢出引文「善良的活着吧」、漏了"她好奇当时为什么写下这句"这个主体；
+#     「零食…蒸蒸日上」被说成「零食店/那家店」（原文没有"店"）；「每日冻态更新（削皮器）+附一则通知」
+#     只留了大扫除和直播时间，把主内容削皮器整段丢掉。→ 补了"先说主体""多块内容都带到""别换对象"。
+#     同日回归：「明天。。再见。。」偶被脑补成"不播啦"，零食偶变成"零食店"，私聊冒"大家"——补了短告别窄规则和"私聊对一个人说"。
+#     第三轮：用户指出零食仍被加了评价/程度（"真心不好吃""味道真的一般"）——收紧为"只按原句意思换说法，只能概括/省略，不能新增信息"，并要求写完逐项核对原句。
+#
+# 2026-12-24 起拆成两段调用：
+#   ① 理解层（PROACTIVE_UNDERSTAND_PROMPT，粉丝视角，摘录式）：输出结构化要点，要点必须带原话依据；
+#      unknowns 列未知、unclear 标信息不足（unclear 直接退回原文通知，不调表达层）。
+#   ② 表达层（PROACTIVE_PROMPT）：人设 + 理解层要点 → 私聊一句；逐人个性化时再把用户记忆卡
+#      （称呼/相处/仪式等）注进表达层，代替之前"只替换你/绿冻"的确定性称呼替换。
+PROACTIVE_UNDERSTAND_PROMPT = """你是灰泽满直播间的粉丝，刚看到她发的一条动态/微博。只做**摘录式理解**，只输出 JSON：
+{
+  "type": "直播通知 / 生活分享 / 晚安告别 / 其他",
+  "subject": "这条动态的主体：她在分享或通知什么（一句话，尽量用原句里的词）",
+  "points": [{"text": "要点", "quote": "原句里对应的原话片段"}],
+  "quotes": ["需要原样保留的短引文，没有就空数组"],
+  "unknowns": ["原句没说清、不能确定的地方，没有就空数组"],
+  "unclear": false
+}
+硬规则：
+- 每一条 points 都必须带 quote，quote 必须是原句里原样出现的片段；找不到原话依据的，不要写进 points。
+- 不推测、不补充、不换词：原文说“零食”就写“零食”，不写成“零食店”；原文只说“写完了”就别猜写的是什么。
+- 拿不准或原句没说的，写进 unknowns，不要替它补全。
+- points 的 text 只能用原句已有的词重组，不引入原句没有的名词/动作（原文只说"写完了"，就别写成"完成了书写任务/作业/稿子"）。
+- 原句缺了"写什么/做什么/什么东西/去哪儿"这半边、单独看不懂在说什么时，unclear 必须为 true；subject/points 只摘原话，不猜对象。
+- 原句里自己提出的疑问、感慨、想知道的事也是原文内容，要带原话写进 points（别当成未知丢掉）；unknowns 只放原句确实没交代的背景细节。
+- 主语写“灰泽满”，不要用“她/我”。
+- 如果信息不足、单独看不懂在说什么，unclear 设为 true。
 
-⚠️ **你是在跟绿冻说话，不是在向别人报告你刚才干了什么。**
-反例（错的，读起来像第三人在转述）：
-  "灰泽满刚发了条动态，说明天要直播"
+【原句】
+{content}
+{image_block}"""
+
+
+PROACTIVE_PROMPT = """你刚在网上（面向粉丝/观众）发了一条公开动态。下面有原句和粉丝的视角整理出的要点。现在用你平时在私聊里跟绿冻说话的口气，把这件事顺口告诉他。只写你会发给他的那一句话。
 
 要求：
-- **就一句话，短**，像 QQ 私聊随手打的，不是发公告
-- ⚠️ **补的是"人"，不是"事"。** 内容里**有动作、只是没说是谁**（谁被私信、谁被求、谁在看）时，
-  把"灰泽满"补出来；内容里**只有名词或感叹、压根没有动作**时，别替它造一个动作。
-  不是她做的事，别写成她做的。
-- **提到自己时带上"灰泽满"，把句子说完整**——主动找人说话，本来就该让对方知道是她在讲。
-- **内容本身带着跟人搭话的口气（提问、惊叹），就照那个口气说**，别压成一句干巴巴的陈述。
-- ⚠️ **它是那条内容的"私聊版"**：同一件事，换成你随口讲给一个人听的口气。
-  **不是对它的评论、感想或回应**——你要把这件事**告诉**他，不是**冲着**他说别的话。
-- **不要复述"灰泽满刚才发了什么/说了什么"**：没有"灰泽满刚……"这种句式——
-  你就是正在说这句话的人，不是转述者
-- **绝对别像播报**：不要"灰泽满发了动态""快去看看"这种，就像跟朋友顺口提一句
-  （**自称怎么写由人设决定**：system_prompt 的【自我称呼】+ 说话片段说了算。
-   上面"带上灰泽满"只是**照人设说话**，不是另立一套称呼规矩——曾在此写"自称用'我'最自然"，
-   那才等于把人格文件覆盖了）
-- ⚠️ **"随口"指的是口气，不是少说信息。** 这条内容里对绿冻**有用的东西**
-  （什么时间、去哪儿、做什么、有什么看点）**必须说出来**——时间和那件事本身一个字都不能省。
-  踩坑：曾把"明天来玩这个音游"缩成"明天音游有翻唱"，**粉丝该被邀请的那件事没了**。
-- ⚠️ **内容只是一句状态时（道晚安、说累了、说要去睡、说在吃饭），别把那句话原样再说一遍。**
-  这不是"补细节"，是**把状态说成一句人话**：说清她接下来要做什么、这件事跟绿冻有什么关系。
-  内容里已经暗示的东西（道晚安→要睡了）可以直说；但时间、地点、和谁、做什么具体事
-  这些内容没写的，一个字也不许补。
-- ⚠️ **这是私聊，对一个人说话**：称呼对方用“你”；写成“大家”“各位”“朋友们”就成了播报。
-- ⚠️ **反过来，内容里没写的，一个字也别补。** 她写的是什么、为什么、结果怎样，
-  内容没讲就**别猜**——宁可说得笼统，也不许编一个具体的东西出来。
-  （原文通知已经把整条原样发给绿冻了，所以这句笼统一点完全没关系；编错才糟。）
-  反例（错的）：内容「写完了…终于写完了…」→「**写稿**写得快不行了」
-  （"稿"内容里根本没有；而且「终于写完了」是**已经写完**，不该说成"快不行了"）
-  ⚠️ **但"现在几点"不算补**：【当前时间】那块是注入给她的真事实，说"这个点还不睡"
-  "都两点了"是**用真时间**，不是编造——别把这条规则误读成"不许提时间"。
-- ⚠️ **内容里夹着一个说不清是什么的词的，只丢那个词，别丢整条。** 那个词只有一个名词或感叹、
-  看不出她具体干了什么或要干什么时，**别替它补一个动作、也别给它加评价**，直接不提它；
-  但内容里**确认得了的部分照常说**——哪怕只剩一句道别或一个状态，这一条也照常发。
-  也别把它换个说法（谐音、比喻、近义词）带出来——看不懂的那个词就是不存在。
-  **只有整条都是转发/广告/抽奖这类才输出 NULL**：说得含糊不构成不发这条的理由。
-- ⚠️ **时间是"照原文的说法搬"，不是"换算成几点"。** 原文写"10分钟后""马上""一会儿"
-  "还有半小时"就照这么说——**别自己改成"十点""晚上八点"这种钟点**。换算是另一件事：
-  要挑时区（她人在澳洲、观众在国内），挑错就差几个小时，而原文的相对说法本来就准。
-  踩坑（2026-10-11 真实发出）：动态写"好无聊 **10分钟**后来玩会儿游戏吧"，
-  那句成了"**十点后**来玩会儿游戏嘛"——把 19:55 说成了 22:00，粉丝按错的时间等了俩小时。
-- ⚠️ **有配图时，正文和配图一起看**：正文讲的事 + 图里明确看得到的看点/内容，
-  合成一句对绿冻有用的话；图里没有的别编，正文没说的也别靠想象补。
-  图只是装饰、看不清、或跟正文对不上时，才只按正文说。
-- ⚠️ **别把内容里两件事揉成一件**：「⬇️ / 这个 / 图片里那个」指的是**配图**，
-  不是正文里另外那个名字——拿它去填就会把两件事说混。
-  反例（错的）：内容「会到这个⬇️里面鲨会儿人」+ 正文另有"20:00多来玩BanG Dream"
-  →「晚上八点多来玩BanG Dream! OurNotes嘛，让灰泽满也鲨会儿人」
-  （把**两件事揉成一件**，而且鲨人的根本不是 BanG Dream）
-  **配图看不清、或这条没配图，就只挑一件说**（优先时间/邀请——那件对绿冻最有用）。
-- 不要贴链接、不要提"B站/微博/动态"这些平台词
-- **口气是你的，信息是那条内容的**：可以有态度、可以自嘲、可以吐槽，但别干巴巴照抄原文
-- 如果这条**不适合**拿来主动找人聊天（纯转发、抽奖、广告、只是打卡签到、
-  转发别人的东西），只输出 NULL
+- 就一句话，短，像 QQ 私聊随手打的
+- 直接告诉他这件事，不是对它的评论、感想或回应；别像播报（别用"刚发了条动态/刚发了句……"这种话）
+- 只能按原句和要点换个说法：可以概括、省略次要细节，原句/要点没写的东西一个字也别补；看不懂、信息不足时，可以原样照抄原文，或者干脆不说（输出 NULL），不为改写硬编内容（不知道她在说什么，就别替她补成某件具体的事）
+- 把要点里的主体和主要信息简短带到，别只丢一句引文，也别漏掉分享或通知的任意一块；一条里好几块内容，每块的核心都简短带到
+- 别脑补：短告别（"明天见""晚安"这类）就按告别本身说，别替她补不播、休息、改期之类的原因或安排；写完对照原句核对一遍，每个名词、动作、评价、程度词都要能在原句里找到依据，多出来的删掉
+- 原文是什么就说什么，别换成相近但不同的东西（原文说"零食"就还是零食，不是"零食店"）；哪个东西怎么样也别安错对象；别加原文没有的程度词/强调词（"真的""特别""实在""真心"这类）
+- 时间"照原文的说法搬"，别自己改、别换算成几点（原文说"10分钟"就说"10分钟"，说"18:00"就说"18:00"）
+- 这是私聊，对绿冻一个人说话：话里称呼对方用"你"，别用"大家/各位/朋友们"（原句里在说别人时照原句说）；别贴链接，别提"B站/微博/动态"这些平台词
+- 提到自己时按人设里的自称来（system_prompt 的【自我称呼】：灰泽满）
+- 有配图时，正文和配图一起看，但别把正文和配图两件事揉成一件，拿不准就只挑一件说；图片看不清或跟正文对不上时，只按正文说。内容里夹着看不明白的词，只丢那个词，别替它补动作或评价，能确认的部分照常说
+- 如果这条不适合拿来主动找他聊（纯转发、抽奖、广告、打卡签到，或者信息不足说不清），只输出 NULL
 
-只输出你要说的那句话（或 NULL），不要引号、不要任何前缀解释。
+只输出这句话本身（或 NULL），不要引号、不要任何前缀解释。
 
-【你发的内容（来源：{source}）】
+【原句（来源：{source}）】
 {content}
+【粉丝的视角要点】
+{understanding}
 {image_block}"""
 
 
@@ -243,6 +249,32 @@ def proactive_enabled() -> bool:
 def judge_enabled() -> bool:
     """环境变量 PROACTIVE_JUDGE=0 可关掉开口前的"说不说得清"判断，缺省开。"""
     return os.environ.get("PROACTIVE_JUDGE", "1") != "0"
+
+
+def memory_enabled() -> bool:
+    """环境变量 PROACTIVE_MEMORY=0 可关掉逐人记忆表达（退回确定性称呼替换），缺省开。"""
+    return get_flag("PROACTIVE_MEMORY", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def understanding_aux_enabled() -> bool:
+    """PROACTIVE_UNDERSTAND_AUX=0 可让理解层回到 REPLY 链；缺省用免费 AUX 模型池。"""
+    return get_flag("PROACTIVE_UNDERSTAND_AUX", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _understanding_clients():
+    """理解层（粉丝视角摘录）用的客户端与模型名。
+
+    默认走免费 AUX 模型池；表达层（真正给用户看的那句话）仍固定走 REPLY 链——
+    辅助池模型较弱，只用于结构化理解，不直接产出对外文本。AUX 不可用时回退 REPLY。
+    """
+    if understanding_aux_enabled():
+        try:
+            aux_client, _ = aux_clients_or(_get_clients)
+            return aux_client, aux_model(_get_model_name())
+        except Exception:
+            pass
+    client, _ = _generation_clients()
+    return client, _generation_model()
 
 
 async def content_is_clear(aux_client, text: str) -> bool:
@@ -309,6 +341,171 @@ async def _describe_first_image(vision_client, image_paths) -> str:
         return ""
 
 
+_PERSONALIZE_TOKEN_RE = re.compile(r"你们|您们|绿冻们|你|绿冻|您")
+
+
+def personalize_message(text: str, name: str) -> str:
+    """把主动消息里指代收件人的“你/绿冻”换成记忆里的称呼。
+
+    只做字符串替换、不调模型：动态本身是面向所有人的，绝大多数句子不需要改写；
+    复数“你们/绿冻们”保持不动（避免出现“小明们”这种怪句）。没有称呼时原样返回。
+    """
+    name = (name or "").strip()
+    if not text or not name or name in {"你", "您"}:
+        return text
+    return _PERSONALIZE_TOKEN_RE.sub(
+        lambda m: m.group(0) if m.group(0).endswith("们") else name, text)
+
+
+@dataclass
+class ProactiveDraft:
+    """一次动态的理解结果 + 检索素材，供基线和逐人记忆表达复用。"""
+
+    content: str
+    source: str
+    understanding: str
+    image_block: str = ""
+    fused_items: list = field(default_factory=list)
+    preference_items: list = field(default_factory=list)
+    core_stories: list = field(default_factory=list)
+
+
+class ProactiveText(str):
+    """带 draft 的字符串：对外仍是普通 str，广播时可据此做逐人记忆表达。"""
+
+    draft: ProactiveDraft | None = None
+
+    def __new__(cls, value: str, draft: ProactiveDraft | None = None):
+        obj = super().__new__(cls, value)
+        obj.draft = draft
+        return obj
+
+
+def _understanding_from_raw(raw: str) -> dict | None:
+    try:
+        data = parse_json_block(raw or "")
+        if isinstance(data, dict) and ("subject" in data or "points" in data):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _parse_understanding(raw: str, content: str) -> dict:
+    data = _understanding_from_raw(raw)
+    if data is not None:
+        return data
+    # 兼容测试桩/模型输出不是 JSON：退化成只含主体的最小结构
+    return {"type": "", "subject": (content or "")[:120], "points": [],
+            "quotes": [], "unknowns": [], "unclear": False}
+
+
+def _format_understanding(d: dict) -> str:
+    lines = [f"类别：{d.get('type', '')}", f"主体：{d.get('subject', '')}"]
+    pts = d.get("points") or []
+    if pts:
+        lines.append("要点：")
+        for p in pts:
+            if isinstance(p, dict):
+                text = str(p.get("text") or "").strip()
+                quote = str(p.get("quote") or "").strip()
+                if text:
+                    lines.append(f"- {text}（原话：{quote}）" if quote else f"- {text}")
+            elif str(p).strip():
+                lines.append(f"- {p}")
+    quotes = d.get("quotes") or []
+    if quotes:
+        lines.append("引文：")
+        lines += [f"- {q}" for q in quotes if str(q).strip()]
+    unknowns = d.get("unknowns") or []
+    if unknowns:
+        lines.append("未知（原句没说，不要补）：")
+        lines += [f"- {u}" for u in unknowns if str(u).strip()]
+    if d.get("unclear"):
+        lines.append("信息不足：原句不足以确定在说什么，不要编内容；可以照抄原句或输出 NULL。")
+    return "\n".join(lines)
+
+
+_MEMORY_NOTE = (
+    "\n【你记得的关于这位绿冻的信息】\n{card}\n"
+    "（可以自然地用上——比如称呼、他知道的事、你们的相处方式；用不上就别硬塞，"
+    "也不要编造记忆里没有的信息，更不要为了个性化而补充动态里没有的内容。）\n"
+)
+
+
+async def _understand_dynamic(client, model: str, content: str,
+                              image_block: str = "") -> dict | None:
+    prompt = (PROACTIVE_UNDERSTAND_PROMPT
+              .replace("{content}", content)
+              .replace("{image_block}", image_block))
+    resp = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": "你是灰泽满直播间的粉丝，客观、忠实地理解她发的内容。"},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0, max_tokens=500, **THINKING_DISABLED,
+    )
+    log_cache_usage(resp, "主动理解")
+    data = _understanding_from_raw(extract_chat_content(resp))
+    if data is None:
+        print("[主动发言] 理解层输出无法解析为 JSON")
+    return data
+
+
+def _expression_prompt(draft: ProactiveDraft, memory_card: str = "") -> str:
+    prompt = PROACTIVE_PROMPT.format(
+        source=draft.source, content=draft.content,
+        understanding=draft.understanding, image_block=draft.image_block,
+    )
+    if memory_card:
+        prompt = prompt.replace(
+            "只输出这句话本身",
+            _MEMORY_NOTE.format(card=memory_card) + "\n只输出这句话本身", 1,
+        )
+    return prompt
+
+
+def _expression_messages(draft: ProactiveDraft, prompt: str) -> list:
+    return build_message_list(
+        prompt, draft.fused_items, [],
+        preference_items=draft.preference_items,
+        core_stories=draft.core_stories,
+    )
+
+
+async def _generate_expression(client, draft: ProactiveDraft,
+                               memory_card: str = "", *,
+                               base_messages: list | None = None) -> str | None:
+    prompt = _expression_prompt(draft, memory_card)
+    if memory_card and base_messages:
+        # 系统块在基线与逐人之间相同，只替换最后一条 user 消息——
+        # 避免每张卡重新跑一遍 build_message_list（72 次同步构建会卡住事件循环）。
+        messages = list(base_messages)
+        messages[-1] = {**messages[-1], "content": prompt}
+    else:
+        messages = _expression_messages(draft, prompt)
+    resp = await client.chat.completions.create(
+        model=_generation_model(),
+        messages=messages,
+        temperature=0.9,
+        max_tokens=240,
+        **THINKING_DISABLED,
+    )
+    log_cache_usage(resp, "主动记忆表达" if memory_card else "主动发言")
+    out = extract_chat_content(resp).strip().strip('"').strip("“”")
+    if not out or out.upper().startswith("NULL"):
+        print("[主动发言] 判定不适合主动说")
+        return None
+    if planning_leak_reason(out):
+        print("[主动发言] 检测到规划/旁白，丢弃这一句")
+        return None
+    out = out.split("\n")[0].strip()
+    if not out:
+        return None
+    return ensure_trailing_emoji(out, draft.content)
+
+
 def _record_delivery(user_id, text: str, *, modality: str = "text", response=None) -> None:
     message_id = str(response.get("message_id") or "") if isinstance(response, dict) else ""
     reply_evidence.record_part(str(user_id), uuid4().hex, 0, text,
@@ -326,19 +523,29 @@ async def _deliver_text(bot, user_id, text: str, image_paths, *, record: bool = 
         _record_delivery(user_id, message.extract_plain_text(), response=response)
 
 
+async def _send_voice_images(bot, user_id, image_paths, *, log_suffix: str = "") -> None:
+    """语音已送达，补发图片失败时不重发正文，也不另记一次回复。"""
+    if not image_paths:
+        return
+    try:
+        await _deliver_text(bot, user_id, "", image_paths, record=False)
+    except Exception as e:
+        print(f"⚠️ 主动语音配图发送失败（语音已发）{log_suffix}: {e}")
+
+
 async def deliver_proactive(bot, user_id, text: str,
                             image_paths: list | None = None, *,
                             voice: bool = False) -> str:
-    """把一条主动发言送到一个用户；返回 "voice" / "text"。
+    """把一条主动发言送到一个用户；返回 "voice" / "text" / "paused"。
 
     2026-10-23 用户定：触发主动发言时**直接走语音**，不再推动态/微博原文；
     配图随语音一起发。TTS 合成失败或内容含英文字母时发文字版
     （仍然不推原文）。所有异常由调用方按“单个好友失败不中断”处理。
     """
-    from nonebot.adapters.onebot.v11 import Message, MessageSegment
-
     from .voice import _tts_text, prepare_proactive_tts, send_voice
 
+    if repeat_guard.paused(user_id):
+        return "paused"
     if voice:
         prepared, why = prepare_proactive_tts(text)
         if prepared:
@@ -349,14 +556,7 @@ async def deliver_proactive(bot, user_id, text: str,
                 ok = False
             if ok:
                 _record_delivery(user_id, _tts_text(prepared), modality="voice")
-                if image_paths:
-                    try:
-                        msg = Message()
-                        for p in image_paths:
-                            msg += MessageSegment.image(file=str(p))
-                        await bot.send_private_msg(user_id=user_id, message=msg)
-                    except Exception as e:
-                        print(f"⚠️ 主动语音配图发送失败（语音已发）: {e}")
+                await _send_voice_images(bot, user_id, image_paths)
                 return "voice"
             print("[主动] 语音合成/发送失败 → 改发文字版")
         else:
@@ -369,95 +569,179 @@ async def deliver_proactive(bot, user_id, text: str,
 async def broadcast_proactive(bot, targets, text: str,
                               image_paths: list | None = None, *,
                               voice: bool = False, record: bool = True) -> dict:
-    """把一条主动发言广播给多个用户：**TTS 只合成一次**，再按并发上限并行发送。
+    """把一条主动发言广播给多个用户：基线只合成一次，逐人记忆表达限并发。
 
-    为什么单独有这个（2026-10-24）：300 个好友逐个 `send_voice` 会串行跑——每个都要
-    等 TTS 锁、复检缓存、再发消息，整体几十秒起步。这里把合成挪到循环外，发送用
-    `asyncio.Semaphore` 限并发（默认 8，可用 `PROACTIVE_PUSH_CONCURRENCY` 调），
-    单个好友失败不影响其他人。
+    并发约束（2026-12-24 接入记忆表达）：
+    - 记忆卡读取放到线程，不阻塞事件循环；
+    - 逐人表达按唯一记忆卡去重，受 `PROACTIVE_MEMORY_CONCURRENCY`（默认 2：reply 池
+      总并发 4、每模型 2，留一半槽位给聊天回复）和 `PROACTIVE_MEMORY_TIMEOUT`（默认 25s）
+      约束，失败/超时回退共享基线文案；
+    - TTS 始终**串行**合成（保护本地 GPT-SoVITS 与聊天语音），按唯一文案去重；
+      无记忆的用户先用基线文案发走，个性化用户边合成边发送；
+    - 发送并发仍由 `PROACTIVE_PUSH_CONCURRENCY`（默认 8）限制。
+    没有 draft（降级/单测）时沿用确定性称呼替换。
     """
-    from nonebot.adapters.onebot.v11 import Message, MessageSegment
-
     from .voice import _tts_text, prepare_proactive_tts, send_voice_file, synthesize_voice
 
-    ids = list(dict.fromkeys(str(t) for t in (targets or []) if t))
+    ids = list(dict.fromkeys(str(t) for t in (targets or []) if t and not repeat_guard.paused(t)))
     if not ids:
         return {"voice": 0, "text": 0, "failed": 0, "total": 0}
     try:
         concurrency = max(1, int(os.environ.get("PROACTIVE_PUSH_CONCURRENCY", "8")))
     except ValueError:
         concurrency = 8
+    try:
+        memory_concurrency = max(1, int(get_flag("PROACTIVE_MEMORY_CONCURRENCY", "2")))
+    except (TypeError, ValueError):
+        memory_concurrency = 2
+    try:
+        memory_timeout = max(0.1, float(get_flag("PROACTIVE_MEMORY_TIMEOUT", "25")))
+    except (TypeError, ValueError):
+        memory_timeout = 25.0
 
-    wav_path = None
-    spoken = ""
-    if voice:
-        prepared, why = prepare_proactive_tts(text)
-        if prepared:
-            wav_path = await synthesize_voice(prepared)
-            if wav_path is None:
-                print("[主动] 语音合成失败 → 全量改发文字")
-            else:
-                spoken = _tts_text(prepared)
-        else:
-            print(f"[主动] 内容不适合语音（{why}）→ 全量改发文字")
+    draft = getattr(text, "draft", None)
+    if draft is not None and not memory_enabled():
+        draft = None
+    base_text = str(text)
 
     sem = asyncio.Semaphore(concurrency)
     stats = {"voice": 0, "text": 0, "failed": 0, "total": len(ids)}
 
-    # 她发出去的是「正文 + 配图」，但 append_bot_message 旧版只记正文——
-    # 下一轮对方聊到那张图时，她的历史里只有一句话，完全不知道自己发过图。
-    # 这里把配图说明并进同一条记忆行（只描述第一张，够指代；多张只报数量）。
-    memory_text = to_memory_line(text)
+    # 她发出去的是「正文 + 配图」：描述一次，拼到每个用户各自的记忆行里。
+    image_prefix = ""
     if record and image_paths:
         desc = (await _describe_first_image(get_vision_client(), image_paths) or "").strip()
         desc = " ".join(desc.split())
         if len(desc) > 120:
             desc = desc[:120] + "…"
-        count = len(image_paths)
-        head = "发了1张图片" if count == 1 else f"发了{count}张图片"
+        head = f"发了{len(image_paths)}张图片"
         note = f"{head}：{desc}" if desc else head
-        memory_text = f"[{note}] {memory_text}".strip()
+        image_prefix = f"[{note}] "
 
-    async def _send_images(uid: str) -> None:
-        if not image_paths:
-            return
-        try:
-            msg = Message()
-            for p in image_paths:
-                msg += MessageSegment.image(file=str(p))
-            await bot.send_private_msg(user_id=uid, message=msg)
-        except Exception as e:
-            print(f"⚠️ 主动语音配图发送失败（语音已发）user={uid}: {e}")
+    async def synth_for(msg: str) -> tuple[str | None, str]:
+        prepared, why = prepare_proactive_tts(msg)
+        if not prepared:
+            print(f"[主动] 内容不适合语音（{why}）→ 这段改发文字")
+            return None, ""
+        wav = await synthesize_voice(prepared)
+        if wav is None:
+            print("[主动] 语音合成失败 → 这段改发文字")
+            return None, ""
+        return wav, _tts_text(prepared)
 
-    async def one(uid: str) -> None:
+    async def deliver_one(uid: str, msg_text: str, wav_path: str | None, spoken: str) -> None:
         async with sem:
+            if repeat_guard.paused(uid):  # 语音合成或排队期间可能刚触发暂停
+                stats["total"] -= 1
+                return
             try:
+                voice_ok = False
                 if wav_path:
                     try:
-                        ok = await send_voice_file(bot, uid, True, wav_path)
+                        voice_ok = await send_voice_file(bot, uid, True, wav_path)
                     except Exception as e:
                         print(f"⚠️ 主动语音发送异常（改发文字）user={uid}: {e}")
-                        ok = False
-                    if ok:
-                        if record:
-                            _record_delivery(uid, spoken, modality="voice")
-                        await _send_images(uid)
-                        stats["voice"] += 1
-                    else:
-                        await _deliver_text(bot, uid, text, image_paths, record=record)
-                        stats["text"] += 1
+                if voice_ok:
+                    if record:
+                        _record_delivery(uid, spoken, modality="voice")
+                    await _send_voice_images(bot, uid, image_paths, log_suffix=f"user={uid}")
+                    stats["voice"] += 1
                 else:
-                    await _deliver_text(bot, uid, text, image_paths, record=record)
+                    await _deliver_text(bot, uid, msg_text, image_paths, record=record)
                     stats["text"] += 1
                 if record:
-                    append_bot_message(uid, memory_text)
+                    append_bot_message(uid, (image_prefix + to_memory_line(msg_text)).strip())
             except Exception as e:
                 stats["failed"] += 1
                 print(f"⚠️ 主动推送失败 user={uid}: {e}")
 
-    await asyncio.gather(*(one(uid) for uid in ids))
-    print(f"[主动] 广播 {len(ids)} 人：语音 {stats['voice']} / 文字 {stats['text']} / "
-          f"失败 {stats['failed']}（并发 {concurrency}）")
+    # ---- 无 draft：旧路径（确定性称呼替换；测试/降级用） ----
+    if draft is None:
+        names = await asyncio.to_thread(
+            lambda: {uid: user_address_name(uid) for uid in ids})
+        texts = {uid: personalize_message(base_text, names.get(uid, "")) for uid in ids}
+        named = sum(1 for uid in ids if texts[uid] != base_text)
+        wav_paths: dict[str, str] = {}
+        spokens: dict[str, str] = {}
+        if voice:
+            for msg in dict.fromkeys(texts.values()):
+                wav, spoken = await synth_for(msg)
+                if wav:
+                    wav_paths[msg], spokens[msg] = wav, spoken
+        await asyncio.gather(*(
+            deliver_one(uid, texts[uid], wav_paths.get(texts[uid]), spokens.get(texts[uid], ""))
+            for uid in ids
+        ))
+        extra = f"，个性化 {named} 人/{len(set(texts.values()))} 种文案" if named else ""
+        print(f"[主动] 广播 {stats['total']} 人：语音 {stats['voice']} / 文字 {stats['text']} / "
+              f"失败 {stats['failed']}（并发 {concurrency}{extra}）")
+        return stats
+
+    # ---- 有 draft：记忆卡 → 逐卡表达（限并发）→ 语音串行合成 → 发送 ----
+    cards = await asyncio.to_thread(lambda: {uid: user_state_card(uid) for uid in ids})
+    plain_ids = [uid for uid in ids if not cards.get(uid)]
+    card_ids = [uid for uid in ids if cards.get(uid)]
+
+    tasks: list[asyncio.Task] = []
+    base_wav, base_spoken = (None, "")
+    if voice:
+        base_wav, base_spoken = await synth_for(base_text)
+    # 无记忆的用户立刻用基线文案发走，不等待个性化生成
+    for uid in plain_ids:
+        tasks.append(asyncio.create_task(deliver_one(uid, base_text, base_wav, base_spoken)))
+
+    # 同一张记忆卡只调一次模型；同卡的多个用户共享同一句
+    card_groups: dict[str, list[str]] = {}
+    for uid in card_ids:
+        card_groups.setdefault(cards[uid], []).append(uid)
+
+    reply_client, _ = _generation_clients()
+    llm_sem = asyncio.Semaphore(memory_concurrency)
+    card_texts: dict[str, str] = {}
+    fallback_groups = 0
+    base_messages = _expression_messages(draft, _expression_prompt(draft)) if card_groups else None
+
+    async def gen_card(card: str) -> None:
+        nonlocal fallback_groups
+        async with llm_sem:
+            try:
+                out = await asyncio.wait_for(
+                    _generate_expression(reply_client, draft, memory_card=card,
+                                         base_messages=base_messages),
+                    timeout=memory_timeout,
+                )
+            except Exception as e:
+                print(f"⚠️ 主动记忆表达失败（回退共享文案）: {type(e).__name__}: {e}")
+                out = None
+            if not out:
+                fallback_groups += 1
+                out = base_text
+            card_texts[card] = out
+
+    await asyncio.gather(*(gen_card(card) for card in card_groups))
+
+    uid_text = {uid: card_texts.get(cards[uid], base_text) for uid in card_ids}
+    unique_msgs = list(dict.fromkeys(uid_text.values()))
+    if voice:
+        for msg in unique_msgs:
+            if msg == base_text and base_wav:
+                wav, spoken = base_wav, base_spoken
+            else:
+                wav, spoken = await synth_for(msg)
+            for uid in card_ids:
+                if uid_text[uid] == msg:
+                    tasks.append(asyncio.create_task(deliver_one(uid, msg, wav, spoken)))
+    else:
+        for uid in card_ids:
+            tasks.append(asyncio.create_task(deliver_one(uid, uid_text[uid], None, "")))
+
+    if tasks:
+        await asyncio.gather(*tasks)
+    extra = f"，记忆表达 {len(card_groups)} 组/{len(card_ids)} 人"
+    if fallback_groups:
+        extra += f"（{fallback_groups} 组回退共享文案）"
+    print(f"[主动] 广播 {stats['total']} 人：语音 {stats['voice']} / 文字 {stats['text']} / "
+          f"失败 {stats['failed']}（并发 {concurrency}，记忆并发 {memory_concurrency}{extra}）")
     return stats
 
 
@@ -465,10 +749,11 @@ async def compose_proactive(content: str, source: str = "B站",
                             image_paths: list | None = None) -> str | None:
     """把一条动态/微博转成她会主动说的私聊消息；不适合主动说返回 None。
 
-    **素材走主链路**：`gather_retrieval`（人设 + 按这条内容检索的素材）+
-    `build_message_list`（周表 / 感知 / 名词库 / 样本 / 偏好 / 核心记忆 一次到位），
-    跟聊天共用同一份人格数据。
-
+    2026-12-24 起拆两段：
+      ① 理解层（粉丝视角摘录式要点，unclear 直接退回原文通知，不生成主动句）；
+      ② 表达层（人设 + 要点 → 私聊一句）。
+    返回带 `.draft` 的 `ProactiveText`（仍是 str），广播层据此给有记忆的好友逐人表达。
+    素材走主链路：`gather_retrieval` + `build_message_list` 跟聊天共用同一份人格数据。
     失败（异常/空）也返回 None —— 由调用方决定退回通知模板还是不发。
     """
     text = (content or "").strip()
@@ -503,40 +788,40 @@ async def compose_proactive(content: str, source: str = "B站",
         ctx = await gather_retrieval(text, text, "", aux_client, zhipu_client,
                                      is_user_msg=False)
 
-        # 组装：跟聊天同一套（周表 / 当前时间+直播状态 / 名词库 / 偏好 / 核心记忆…）。
-        # 记忆两路传空——主动发言是**广播给所有好友**的，没有"这个用户"这回事。
-        messages = build_message_list(
-            PROACTIVE_PROMPT.format(source=source, content=text, image_block=image_block),
-            ctx["fused_items"], [],
+        # 生成用主回复专用链（2026-11-14 用户定）：主动发言同样是用户可见的
+        # 角色扮演输出，与主回复共用同一套模型/降级，不走辅助链的 agnes。
+        reply_client, _ = _generation_clients()
+
+        # 理解层只做结构化摘录，默认走免费 AUX 池（PROACTIVE_UNDERSTAND_AUX=0 回 REPLY）。
+        understand_client, understand_model = _understanding_clients()
+        parsed = await _understand_dynamic(understand_client, understand_model, text,
+                                           image_block=image_block)
+        # AUX 池偶发 JSON 不可解析或误标信息不足：这两种情况用 REPLY 复核一次，
+        # 正常结果不额外花钱（宁可多一次调用，也不误杀或喂垃圾要点给表达层）。
+        if (parsed is None or parsed.get("unclear")) and understanding_aux_enabled():
+            print("[主动发言] 理解层 AUX 结果异常（无法解析或标信息不足）→ REPLY 复核一次")
+            checked = await _understand_dynamic(reply_client, _generation_model(), text,
+                                                image_block=image_block)
+            if checked is not None:
+                parsed = checked
+        if parsed is None:
+            parsed = _parse_understanding("", text)
+        if parsed.get("unclear"):
+            print("[主动发言] 理解层判为信息不足/看不清 → 不生成主动句（退回原文通知）")
+            return None
+        understanding = _format_understanding(parsed)
+
+        draft = ProactiveDraft(
+            content=text, source=source, understanding=understanding,
+            image_block=image_block,
+            fused_items=ctx["fused_items"],
             preference_items=ctx["preference_items"],
             core_stories=ctx["core_stories"],
         )
-
-        # 生成也用主回复专用链（2026-11-14 用户定）：主动发言同样是用户可见的
-        # 角色扮演输出，和主回复共用同一套模型/降级，不走辅助链的 agnes。
-        reply_client, _ = _generation_clients()
-        resp = await reply_client.chat.completions.create(
-            model=_generation_model(),
-            messages=messages,
-            temperature=0.9,
-            max_tokens=240,
-            **THINKING_DISABLED,
-        )
-        log_cache_usage(resp, "主动发言")
-        out = extract_chat_content(resp).strip().strip('"').strip("“”")
-        if not out or out.upper().startswith("NULL"):
-            print("[主动发言] 判定不适合主动说")
-            return None
-        # 主动发言没有主回复那条重写兜底；命中规划/旁白就直接不发（原文通知照旧）。
-        if planning_leak_reason(out):
-            print("[主动发言] 检测到规划/旁白，丢弃这一句")
-            return None
-        # 只取第一行：模型偶尔会多写一句
-        out = out.split("\n")[0].strip()
+        out = await _generate_expression(reply_client, draft)
         if not out:
             return None
-        # 原文带 emoji → 这句话结尾也带一个（照抄原文的，不是自造）
-        return ensure_trailing_emoji(out, text)
+        return ProactiveText(out, draft)
     except Exception as e:
         print(f"⚠️ 主动发言生成失败（返回 None）: {e}")
         return None

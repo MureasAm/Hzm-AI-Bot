@@ -16,7 +16,8 @@ _OWN_NAME = re.compile(
     r"^(?:(?P<intro>我(?:的)?(?:本名|真名|网名|昵称|外号|名字|曾用名|艺名)(?:是|叫|为)|"
     r"我(?:叫|是|自称))|你(?:平时|经常|常)?(?:叫|喊|称呼)我的(?:外号|昵称|名字)(?:是|叫|为)|"
     r"(?:(?:以后|今后|平时|平常|从今以后|这次|就|请|麻烦|你|能不能|可不可以|可以|能|"
-    r"经常|常常|常|一直|只要|要是害羞|希望你|想让你)\s*)*(?:(?:叫|喊|称呼)我(?:为)?|管我叫))"
+    r"经常|常常|常|一直|只要|要是害羞|希望你|想让你|(?:还)?愿不愿意)\s*)*"
+    r"(?:(?:叫|喊|称呼)我(?:为)?|管我叫))"
     r"\s*",
     re.I,
 )
@@ -44,6 +45,81 @@ _HER_TO_USER = re.compile(
 )
 _ATTITUDE_QUESTIONS = {"喜不喜欢", "想不想", "爱不爱"}
 _ATTITUDES = {"喜不喜欢": "喜欢", "想不想": "想念", "爱不爱": "爱", "想": "想念"}
+
+
+_SELF_REFERENCE = re.compile(
+    r"^(?:(?:我是说|我说的是|我希望|我想让|我让|让|请|那|要不|原本|还是)\s*)*"
+    r"(?:(?:昨天|之前|上次|我们|你)?(?:不是)?(?:说好|约好|答应)(?:过|了)?(?:要)?)?"
+    r"(?:(?:以后|往后|今后|从今以后|从现在起|平时|一直|你|都|就|要|开始|继续|改成|改为)\s*)*"
+    r"(?P<cancel>(?:不要|不用|别|不必)(?:再)?)?"
+    r"(?:自称(?:为)?|(?:称呼|叫|喊)自己(?:为)?|用(?=.+(?:自称|称呼自己)))\s*"
+    rf"[{_NAME_QUOTES}]?(?P<name>[\w·]{{1,12}}?)[{_NAME_QUOTES}]?"
+    r"(?:来?(?:自称|称呼自己))?(?:了|就好|就行|的嘛|的吧)?[吧叭啦啊呀哦]{0,3}[。！!~～]*$"
+)
+
+
+def self_reference_change(text: str, aliases: tuple[str, ...]) -> tuple[str, str] | None:
+    """Only a request about her own speech can change the standing private name."""
+    change = None
+    for line in author_text(text).splitlines():
+        # Keep scope and reported speech attached even across a comma.
+        line = line.strip()
+        if re.search(r"今天|今晚|这次|这回|一次|一回|临时|试试|如果|假如|要是|扮演|他说|她说|朋友说", line):
+            continue
+        for part in re.split(r"[，,。！!；;]", line):
+            clause = part.strip()
+            match = _SELF_REFERENCE.fullmatch(clause)
+            if not match or match["name"].casefold() not in aliases:
+                continue
+            if not match["cancel"] and not re.search(
+                    r"以后|今后|往后|从现在起|平时|一直|希望|让你|请|说好|约好|答应|开始|继续|改[成为]|[吧叭]|就好|就行", clause):
+                continue
+            change = ("retract" if match["cancel"] else "upsert", match["name"].casefold())
+    return change
+
+
+_DENIED_TOPIC = re.compile(
+    r"^(?:(?:你)?(?:记错了|搞错了|弄错了)[，,。！!]\s*)?"
+    r"我(?:自己)?(?:前面|之前|以前|前几天|刚才|刚刚|上次|昨天|可|也|又|根本|从来|从|压根|并)*"
+    r"(?:没(?:有)?|未)(?:跟你|对你|和你|向你)?(?:说|提到|提起|提|讲)(?:过)?"
+    r"(?:什么|有关于|关于)?\s*"
+    rf"[{_NAME_QUOTES}]?(?P<topic>[\w·]{{2,40}}?)[{_NAME_QUOTES}]?"
+    r"(?:的事(?:情)?|这件事|这回事)?(?:啊|呀|哦|啦|吧|呢|的)*[。！!~～]*$"
+)
+
+
+def denied_topics(text: str) -> set[str]:
+    """Explicit first-person denials only. Never infer a topic from the bot reply."""
+    topics = set()
+    for line in author_text(text).splitlines():
+        match = _DENIED_TOPIC.fullmatch(line.strip())
+        if match and not match["topic"].endswith(("吗", "么", "嘛")):
+            topics.add(match["topic"])
+    return topics
+
+
+# Unlike "I never said X", a denial of a present situation cannot undo history.
+_REALITY_DENIAL = re.compile(
+    r"^(?:(?:那|这)?(?:只?是梦|是假设|开玩笑|你记错了|都说了是梦)[啊呀咯啦了]*[，,]\s*)?"
+    r"(?:(?:现实中?|实际上|事实上|其实)(?:我)?|我(?:现实中?|实际上|根本|压根|并|其实|真的|从来)?|"
+    r"(?:现实中?|实际上|事实上|其实)我(?:根本|压根|并|真的))"
+    r"没(?:有)?(?:在)?(?P<topic>[\w·]{2,32}?)(?:啊|呀|哦|啦|呢|的)*[。！!~～]*$"
+)
+
+
+def denied_current_topics(text: str) -> set[str]:
+    topics = set()
+    for line in author_text(text).splitlines():
+        match = _REALITY_DENIAL.fullmatch(line.strip())
+        if not match:
+            continue
+        topic = match["topic"]
+        if (topic.startswith(("说", "提", "讲", "有", "跟你", "告诉", "想过"))
+                or topic.endswith(("吗", "么", "嘛", "吧", "了"))
+                or topic in {"时间", "什么", "关系", "事情", "问题", "意思", "办法"}):
+            continue
+        topics.add(topic)
+    return topics
 
 
 def author_text(text: str) -> str:

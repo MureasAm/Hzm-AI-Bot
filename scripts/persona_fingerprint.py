@@ -35,6 +35,11 @@ import statistics
 import sys
 from pathlib import Path
 
+if __package__:
+    from . import _common
+else:
+    import _common
+
 ROOT = Path(__file__).resolve().parent.parent
 EVALDIR = ROOT / "outputs" / "eval"
 
@@ -88,7 +93,9 @@ def _baseline_texts() -> list:
             r = json.loads(line)
         except Exception:
             continue
-        t = (r.get("reply") or "").strip()
+        if not isinstance(r, dict) or not isinstance(r.get("reply"), str):
+            continue
+        t = r["reply"].strip()
         if t and str(r.get("session", "")).isdigit():
             out.append(t)
     return out
@@ -142,16 +149,13 @@ def main():
     base_texts = _baseline_texts()
     gen_texts = _existing_generated()
     if not base_texts:
-        print(f"❌ 没有 {CHAT_LOG}（CHATLOG=0 时不会落盘）")
+        print(f"❌ {_common.DATA_DIR / 'chat_log'} 没有可用记录（CHATLOG=0 时不会落盘）")
         return 1
     fb = fingerprint(base_texts)
     print(f"📐 基准 = her {len(base_texts)} 条真实私聊回复\n")
     if args.baseline_stats:
         print(f"{'维度':<10}{'均值':>10}{'标准差':>10}   （标准差大的维度不适合当判据）")
         for k in fb:
-            vals = [v for v in (
-                [1 if SELF.search(t) else 0 for t in base_texts] if k == "自称率" else []
-            )]
             print(f"{k:<10}{fb[k]:>10.3f}")
         return 0
 

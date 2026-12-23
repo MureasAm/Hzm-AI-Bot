@@ -1,8 +1,12 @@
-"""置顶动态里的周表图：换图/公告两条触发，同一张图只推一次。
+# -*- coding: utf-8 -*-
+"""置顶动态里的周表图：换图/公告触发 **静默同步 schedule.json**，不再主动推送。
 
 2026-11-09 实测：置顶项 `module_tag.text == "置顶"`，周表是图集第 4 张
 （882×1080，`SCHEDULE 11月9日-11月15日`）。换图 = CDN 文件名哈希变，
 pub_ts 不变（编辑更新），所以不能靠动态 id/时间判。
+
+2026-12-08 用户改定：抓取只负责把周表写进注入数据；她自己的「周表已更新」
+动态由普通动态链路照常推送，这条通道**不许发消息**。
 """
 from pathlib import Path
 
@@ -42,11 +46,13 @@ def _pinned(hashes, pid="p1"):
 
 
 def _setup(monkeypatch, pinned, state, download_ok=True):
+    """打桩：置顶读取 / 图片下载 / OCR / 推送。返回 (monitor, 推送记录, OCR 记录)。"""
     m = _make(state)
-    pushed = []
+    pushed, ocr = [], []
 
     async def fake_push(bot, content, image_paths=None, record=True, voice=False):
         pushed.append((content, list(image_paths or []), voice))
+        return True
 
     async def fake_pinned(uid, items=None, use_network=True):
         return pinned
@@ -56,103 +62,110 @@ def _setup(monkeypatch, pinned, state, download_ok=True):
             raise RuntimeError("下载失败")
         return Path("week.png")
 
+    async def fake_ocr(path, timeout=90.0):
+        ocr.append(path)
+        return True
+
     monkeypatch.setattr(m, "_push", fake_push)
     monkeypatch.setattr(bb, "fetch_pinned_dynamic", fake_pinned)
     monkeypatch.setattr(bb, "_download_image", fake_dl)
-    return m, pushed
+    monkeypatch.setattr(bb, "auto_update_schedule", fake_ocr)
+    return m, pushed, ocr
 
 
-class TestWeekTable:
-    async def test_first_seen_records_baseline_without_push(self, monkeypatch):
-        m, pushed = _setup(monkeypatch, _pinned(["a", "b", "c", "w1"]), state={})
-        handled = await m._check_week_table(FakeBot())
-        assert handled is False and pushed == []
+class TestWeekTableSync:
+    async def test_first_seen_records_baseline_without_ocr_or_push(self, monkeypatch):
+        m, pushed, ocr = _setup(monkeypatch, _pinned(["a", "b", "c", "w1"]), state={})
+        handled = await m._check_week_table()
+        assert handled is False and pushed == [] and ocr == []
         assert m.state["pinned_pic_hashes"] == ["a", "b", "c", "w1"]
         assert m.state["week_pic_index"] == 3
 
-    async def test_changed_schedule_slot_pushes_once(self, monkeypatch):
+    async def test_changed_schedule_slot_ocrs_once_and_never_pushes(self, monkeypatch):
         state = {"pinned_id": "p1", "pinned_pic_hashes": ["a", "b", "c", "w1"],
                  "week_pic_index": 3}
-        m, pushed = _setup(monkeypatch, _pinned(["a", "b", "c", "w2"]), state)
-        handled = await m._check_week_table(FakeBot())
+        m, pushed, ocr = _setup(monkeypatch, _pinned(["a", "b", "c", "w2"]), state)
+        handled = await m._check_week_table()
         assert handled is True
-        assert len(pushed) == 1
-        assert pushed[0][1] and pushed[0][1][0].name == "week.png"
+        assert ocr == [Path("week.png")]
+        assert pushed == [], "抓取周表只写数据，不许主动推送"
         assert m.state["last_pushed_week_pic"] == "w2"
-        # 同一张图再轮询：不重复推
-        pushed.clear()
-        handled = await m._check_week_table(FakeBot())
-        assert handled is False and pushed == []
+        # 同一张图再轮询：不重复 OCR
+        ocr.clear()
+        await m._check_week_table()
+        assert ocr == []
 
     async def test_unrelated_pinned_image_change_is_ignored(self, monkeypatch):
-        """月度大航海礼物/立绘换了，不是周表槽位 → 不推（除非公告同时到）。"""
+        """月度大航海礼物/立绘换了，不是周表槽位 → 不 OCR（除非公告同时到）。"""
         state = {"pinned_id": "p1",
                  "pinned_pic_hashes": ["a", "b", "c", "w1", "gift1"],
                  "week_pic_index": 3}
-        m, pushed = _setup(
+        m, pushed, ocr = _setup(
             monkeypatch, _pinned(["a", "b", "c", "w1", "gift2"]), state)
-        await m._check_week_table(FakeBot())
-        assert pushed == []
+        await m._check_week_table()
+        assert ocr == [] and pushed == []
         assert m.state["pinned_pic_hashes"][-1] == "gift2"
 
-    async def test_announcement_pushes_current_schedule_even_without_change(self, monkeypatch):
+    async def test_announcement_syncs_current_schedule_even_without_change(self, monkeypatch):
         state = {"pinned_id": "p1", "pinned_pic_hashes": ["a", "b", "c", "w1"],
                  "week_pic_index": 3}
-        m, pushed = _setup(monkeypatch, _pinned(["a", "b", "c", "w1"]), state)
+        m, pushed, ocr = _setup(monkeypatch, _pinned(["a", "b", "c", "w1"]), state)
         ann = {"id": "new", "text": "你好 本周周表已更新"}
-        handled = await m._check_week_table(FakeBot(), announcement=ann)
-        assert handled is True and len(pushed) == 1
+        handled = await m._check_week_table(announcement=ann)
+        assert handled is True and ocr == [Path("week.png")] and pushed == []
         assert m.state["last_pushed_week_pic"] == "w1"
 
-    async def test_announcement_after_already_pushed_is_handled_without_duplicate(self, monkeypatch):
+    async def test_announcement_after_already_synced_is_noop(self, monkeypatch):
         state = {"pinned_id": "p1", "pinned_pic_hashes": ["a", "b", "c", "w1"],
                  "week_pic_index": 3, "last_pushed_week_pic": "w1"}
-        m, pushed = _setup(monkeypatch, _pinned(["a", "b", "c", "w1"]), state)
+        m, pushed, ocr = _setup(monkeypatch, _pinned(["a", "b", "c", "w1"]), state)
         handled = await m._check_week_table(
-            FakeBot(), announcement={"id": "new", "text": "本周周表已更新"})
-        assert handled is True and pushed == []
+            announcement={"id": "new", "text": "本周周表已更新"})
+        assert handled is True and ocr == [] and pushed == []
 
     async def test_slot_shift_after_insert_uses_vision(self, monkeypatch):
         """她在图集前面插了一张图 → 周表槽位后移，视觉重找。"""
         state = {"pinned_id": "p1", "pinned_pic_hashes": ["a", "b", "c", "w1"],
                  "week_pic_index": 3}
         pinned = _pinned(["x", "a", "b", "c", "w2"])
-        m, pushed = _setup(monkeypatch, pinned, state)
+        m, pushed, ocr = _setup(monkeypatch, pinned, state)
 
         async def fake_is_week(url):
             return "w2" in url
 
         monkeypatch.setattr(bb, "_image_is_week_table", fake_is_week)
         handled = await m._check_week_table(
-            FakeBot(), announcement={"id": "new", "text": "本周周表已更新"})
-        assert handled is True and len(pushed) == 1
+            announcement={"id": "new", "text": "本周周表已更新"})
+        assert handled is True and ocr == [Path("week.png")] and pushed == []
         assert m.state["week_pic_index"] == 4
         assert m.state["last_pushed_week_pic"] == "w2"
 
-    async def test_download_failure_does_not_suppress_announcement(self, monkeypatch):
+    async def test_download_failure_does_not_sync_or_push(self, monkeypatch):
         state = {"pinned_id": "p1", "pinned_pic_hashes": ["a", "b", "c", "w1"],
                  "week_pic_index": 3}
-        m, pushed = _setup(
+        m, pushed, ocr = _setup(
             monkeypatch, _pinned(["a", "b", "c", "w2"]), state, download_ok=False)
         handled = await m._check_week_table(
-            FakeBot(), announcement={"id": "new", "text": "本周周表已更新"})
-        assert handled is False and pushed == []
+            announcement={"id": "new", "text": "本周周表已更新"})
+        assert handled is False and pushed == [] and ocr == []
 
-    async def test_dynamic_announcement_is_suppressed_when_week_pic_pushed(self, monkeypatch):
-        """公告动态本身不再推文字，只推周表图 + 记水位线。"""
-        m = _make({
-            "last_dynamic_id": "old",
-            "pinned_id": "p1", "pinned_pic_hashes": ["a", "b", "c", "w1"],
-            "week_pic_index": 3,
-        })
-        pushed = []
+
+class TestDynamicStillPushes:
+    async def test_announcement_dynamic_is_pushed_normally(self, monkeypatch):
+        """周表公告是一条普通动态：静默同步之外，它自己照常推送（含配图）。"""
+        m = _make({"last_dynamic_id": "old",
+                   "pinned_id": "p1", "pinned_pic_hashes": ["a", "b", "c", "w1"],
+                   "week_pic_index": 3})
+        pushed, ocr = [], []
 
         async def fake_push(bot, content, image_paths=None, record=True, voice=False):
-            pushed.append(content)
+            pushed.append((content, list(image_paths or [])))
+            return True
 
         async def _dyn():
-            return {"id": "new", "text": "你好 本周周表已更新[UPOWER_1_emm]晚上去吃下🍢",
-                    "image_urls": [], "is_repost": False, "is_live_notice": False}
+            return {"id": "new", "text": "本周周表已更新",
+                    "image_urls": ["https://i0.hdslb.com/bfs/new_dyn/post-new.png"],
+                    "is_repost": False, "is_live_notice": False}
 
         async def fake_pinned(uid, items=None, use_network=True):
             return _pinned(["a", "b", "c", "w2"])
@@ -160,14 +173,20 @@ class TestWeekTable:
         async def fake_dl(url):
             return Path("week.png")
 
+        async def fake_ocr(path, timeout=90.0):
+            ocr.append(path)
+            return True
+
         monkeypatch.setattr(m, "_push", fake_push)
         monkeypatch.setattr(m, "_fetch_latest_dynamic", _dyn)
         monkeypatch.setattr(bb, "fetch_pinned_dynamic", fake_pinned)
         monkeypatch.setattr(bb, "_download_image", fake_dl)
+        monkeypatch.setattr(bb, "auto_update_schedule", fake_ocr)
 
         await m._check_dynamic(FakeBot())
-        assert len(pushed) == 1                    # 只有周表那条
-        assert "周表更新了" in pushed[0]
+        assert ocr == [Path("week.png")]          # 置顶周表静默同步了
+        assert len(pushed) == 1                   # 公告动态本身仍推送
+        assert "周表已更新" in pushed[0][0]
         assert m.state["last_dynamic_id"] == "new"
 
     async def test_plain_dynamic_still_pushes_normally(self, monkeypatch):

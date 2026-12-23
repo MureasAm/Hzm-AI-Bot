@@ -40,10 +40,47 @@ class TestActionTags:
         assert text == body
         assert actions == {"voice": False, "sticker": "喜欢心动"}
 
+    def test_single_bracket_sticker_anywhere_is_removed_without_sending(self):
+        # 2026-11-20~27 的真实记录：句中的 [表情:类别] 以前会原样发给用户。
+        text, actions = reply_style.extract_action_tags(
+            "亲亲抱抱[表情:喜欢心动]，行了行了快闭眼，［表情:害羞腼腆］",
+            sticker_groups={"喜欢心动", "害羞腼腆"},
+        )
+        assert text == "亲亲抱抱，行了行了快闭眼"
+        assert actions == {"voice": False, "sticker": ""}
+
+    def test_fullwidth_double_sticker_tag_uses_the_intended_group(self):
+        text, actions = reply_style.extract_action_tags(
+            "你这串骂得挺全啊［［表情:无语无奈］］",
+            sticker_groups={"无语无奈"},
+        )
+        assert text == "你这串骂得挺全啊"
+        assert actions == {"voice": False, "sticker": "无语无奈"}
+
+    def test_unknown_single_sticker_label_stays_text(self):
+        text, actions = reply_style.extract_action_tags(
+            "这个[表情:不存在的组]照发", sticker_groups={"喜欢心动"},
+        )
+        assert text == "这个[表情:不存在的组]照发"
+        assert actions == {"voice": False, "sticker": ""}
+
     def test_both_tags_and_trailing_comma(self):
         text, actions = reply_style.extract_action_tags("知道啦，[[表情：害羞]] [[语音]]")
         assert text == "知道啦"
         assert actions == {"voice": True, "sticker": "害羞"}
+
+    @pytest.mark.parametrize(("draft", "expected_text", "expected_actions"), [
+        ("[语音] 亲亲。", "亲亲。", {"voice": True, "sticker": ""}),
+        ("［语音］亲亲。", "亲亲。", {"voice": True, "sticker": ""}),
+        ("[唱歌:1]", "", {"voice": False, "sticker": "", "song": "1"}),
+        ("「[语音]」是文字。", "「[语音]」是文字。", {"voice": False, "sticker": ""}),
+    ], ids=["single-voice", "fullwidth-voice", "single-song", "quoted-voice"])
+    def test_single_bracket_voice_and_song_tags_are_normalized(self, draft, expected_text,
+                                                                expected_actions):
+        # 历史行的 [语音] 和模型漏写的 [唱歌:1] 以前会原样发给用户；现在按动作执行。
+        text, actions = reply_style.extract_action_tags(draft)
+        assert text == expected_text
+        assert actions == expected_actions
 
     def test_plain_text_unchanged(self):
         text, actions = reply_style.extract_action_tags("嗯，晚安")

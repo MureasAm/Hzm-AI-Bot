@@ -118,6 +118,13 @@ class TestUnrecognizedSegmentsNotDropped:
     async def _run(self, msg):
         await pkg._handle_chat(bot=SimpleNamespace(), event=_event(msg))
 
+    async def test_faces_and_text_keep_their_segment_order(self):
+        await self._run(Message([MessageSegment.face(54), MessageSegment.text("小满你爱吃什么？"),
+                                 MessageSegment.face(20)]))
+        args, kwargs = self.enqueued[0]
+        assert args[2] == "[表情：可怜]小满你爱吃什么？[表情：偷笑]"
+        assert kwargs["authored_text"] == "小满你爱吃什么？"
+
     @pytest.mark.asyncio
     async def test_json_card_is_not_dropped(self):
         await self._run(Message([MessageSegment("json", {"data": "{}"})]))
@@ -186,19 +193,19 @@ class TestQuotedForwardDetail:
         reply_msg = Message([MessageSegment("forward", {"id": fwd_id})])
         reply = SimpleNamespace(message=reply_msg,
                                 raw_message=f"[CQ:forward,id={fwd_id}]",
-                                sender=SimpleNamespace(user_id="30000", nickname="豆子"))
+                                sender=SimpleNamespace(user_id="30000", nickname="测试群友乙"))
         return SimpleNamespace(reply=reply, self_id="10000",
                                get_user_id=lambda: "20000", raw_message="")
 
     async def test_fetches_and_summarizes(self, monkeypatch):
         nodes = {"message": [
-            {"nickname": "大肥鱼", "content": "怎么把AI调成那种性格"},
-            {"nickname": "豆子", "content": "这也太暴力了"},
+            {"nickname": "测试群友丙", "content": "怎么把AI调成那种性格"},
+            {"nickname": "测试群友乙", "content": "这也太暴力了"},
         ]}
 
         async def fake_get(id):
             return nodes
-        monkeypatch.setattr(pkg, "_render_forward", lambda resp: "大肥鱼：怎么把AI调成那种性格\n豆子：这也太暴力了")
+        monkeypatch.setattr(pkg, "_render_forward", lambda resp: "测试群友丙：怎么把AI调成那种性格\n测试群友乙：这也太暴力了")
 
         async def fake_summarize(raw):
             return "一段关于怎么把 AI 调成那种性格的对话"
@@ -227,7 +234,7 @@ class TestQuotedForwardDetail:
         # 取回的内容要真的出现在注入文本里，否则等于白取
         reply = SimpleNamespace(message=Message([MessageSegment("forward", {"id": "fid1"})]),
                                 raw_message="[CQ:forward,id=fid1]",
-                                sender=SimpleNamespace(user_id="30000", nickname="豆子"))
+                                sender=SimpleNamespace(user_id="30000", nickname="测试群友乙"))
         ev = SimpleNamespace(reply=reply, self_id="10000",
                              get_user_id=lambda: "20000", raw_message="")
         out = pkg._extract_quote_text(ev, "共 8 条：一段关于调 AI 性格的对话")
@@ -237,9 +244,7 @@ class TestQuotedForwardDetail:
 class TestNestedForwardExpansion:
     """转发里**还套着转发**时，内层内容必须取回来展开。
 
-    实测（2026-09-29）：用户转发的记录里还套着一条记录，而"蓝泽大肥鱼被拉进群后的
-    暴力发言"就在里层。旧实现遇到内层 forward 段直接跳过 → 摘要只剩
-    "有人在群里发图并接话，提到自己这儿还有'攻击的'"——**真正的内容一个字没进来**。
+    用虚构的嵌套转发检验摘要不会遗漏内层正文。
     """
 
     def test_nested_ids_from_segment_list(self):
@@ -257,10 +262,10 @@ class TestNestedForwardExpansion:
         assert "转发" in out
 
     async def test_render_deep_expands_inner(self):
-        inner = {"message": [{"nickname": "蓝泽大肥鱼",
+        inner = {"message": [{"nickname": "蓝泽测试群友丙",
                              "content": [{"type": "text", "data": {"text": "怎么把AI调成那种性格"}}]}]}
         outer = {"message": [
-            {"nickname": "豆子", "content": [{"type": "text", "data": {"text": "看这个"}},
+            {"nickname": "测试群友乙", "content": [{"type": "text", "data": {"text": "看这个"}},
                                             {"type": "forward", "data": {"id": "inner1"}}]},
         ]}
 
@@ -271,7 +276,7 @@ class TestNestedForwardExpansion:
         out = await pkg._render_forward_deep(_Bot(), outer)
         assert "调成那种性格" in out           # 内层内容进来了
         assert "内层转发" in out               # 而且标明是内层
-        assert "豆子" in out
+        assert "测试群友乙" in out
 
     async def test_depth_cap_leaves_placeholder(self):
         """层数到顶时留占位说明，不能无限递归、也不能留空。"""

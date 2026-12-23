@@ -1,33 +1,21 @@
-"""会话级记忆（episodic memory）：记录"当前聊什么话题 + 本场关键事件"。
+"""会话记忆按会话写入 user_memory/session/<id>.json。
 
-短期记忆只有最近 5 轮原文（碎片），长期记忆只有用户画像（事实），
-都没有"这一场的调性/话题线"。会话级记忆补上这一层：
-
-- 每轮对话后，用 LLM 判断这轮聊了什么话题、是否转话题、有无关键事件
-- 同一话题持续累积事件；检测到转话题时更替当前话题
-- 下一轮注入【当前会话】给模型，让它接得住会话调性
-- **隔太久（>SESSION_STALE_SECONDS）的上一场**：不再当【当前会话】，
-  但也不丢——降级成 `previous_session_note()` 的「上次聊过（3天前）…」，
-  并明说"这不是现在的话题"。时间戳在这里真正参与提示，而不是当一道静默的闸。
-- 短 query（≤4字）先在会话语境里扩充成完整句，再做 embedding+检索，
-  避免短向量"糊"导致误命中不相关样本
-
-数据：user_memory/session.json，按 user_id 存 {"topic","events","last_active"}
+回复前探测话题、事件与情绪，用本轮语境补全短消息或指代。
+冷场后上一场内容只供「上次聊过」使用。动作回执和语音偏好各有有效期。
 """
 import json
-import os
 import re
 import threading
 from pathlib import Path
 from datetime import datetime, timedelta
 
-from .memory import archive_legacy_file
-from . import injection as inj
+from . import _storage, injection as inj
+from ._storage import read_session as _read_json
+from .config import _get_model_name, aux_model, extract_chat_content, log_cache_usage
 from .constants import PROJECT_ROOT, THINKING_DISABLED
-from .config import log_cache_usage, _get_model_name, extract_chat_content, aux_model
-from .term_hints import terms_hint
-# 时长措辞（"3天"/"2小时"）与长期/短期记忆共用一份，别各写一套（memory re-export 自根模块）
 from .memory import humanize_gap
+from .qq_faces import QQ_FACE_TOKEN
+from .term_hints import terms_hint
 
 SESSION_MEMORY_FILE = PROJECT_ROOT / "user_memory" / "session.json"   # 【旧】单文件：已拆，留作迁移源
 SESSION_DIR = PROJECT_ROOT / "user_memory" / "session"                # 【现】会话记忆：一个会话一个文件
@@ -36,30 +24,12 @@ SESSION_DIR = PROJECT_ROOT / "user_memory" / "session"                # 【现�
 SHORT_QUERY_MAX_CHARS = 4
 # 单用户保留的最大事件数（防无限膨胀）
 MAX_EVENTS_PER_SESSION = 6
-# 会话冷场阈值（秒）：**按"距上一条消息"算，3 小时**。
-# ⚠️ 2026-10-10 改（推翻 2026-10-05 的"按话题年龄 topic_since、24h"）：
-#    原顾虑是"last_active 每轮刷新 → 话题永不老化"，但那是把"话题跨天延续"当成常态了。
-#    真实对话是**一阵一阵的**：停几个小时再回来，就是新的一场。所以改成
-#    "几小时内没消息 → 这场过去了"，阈值也从 24h 收到 3h。
-#    topic_since 仍保留（用于"这个话题几点开始的"），但**不再决定过期**。
+# 冷场按最后一条消息计时，话题开始时间只用于说明话题年龄。
 SESSION_STALE_SECONDS = 3 * 3600
-# 情绪只在这段时间内算“此刻”（2026-11-05 用户定）：新情绪直接覆盖旧的；
-# 一小时没更新就不再注入，避免两小时前的崩溃继续指挥这一轮的语气。
+# 同一场内，情绪只在最近一小时有效。
 MOOD_INJECT_SECONDS = 3600
-# 情绪（mood）与话题同寿命：一起在 3 小时后消散（2026-10-10，用户定）。
 MOOD_STALE_SECONDS = MOOD_INJECT_SECONDS
-# 「上次聊过」提示的阈值（2026-10-16 改：**和话题消散那条对齐**）。
-# ⚠️ 原来它单独一条、而且是 **12 小时**，理由是"按 3h 提示太吵"。但那留出一个
-#    **3~12 小时的盲区**：话题 3h 就消散了、提示又还没到 → **这一场对谁都不存在**。
-#    实测线上 245 个真实会话里 **54 个正落在盲区**；而且方向是反的——
-#    8 小时前聊的什么都不说，13 小时前反而说"上次聊过"。越近越相关，行为却相反。
-#
-#    现在对齐：**一场满 3 小时就算过去了，同时降级成【上次聊过】**，两块无缝。
-#    不会因此"太吵"：这条提示只会在**隔了这么久之后回来的第一句**上出现一次
-#    （`previous_session_note` 在 `probe_session` 之前调用，probe 一跑就把
-#      last_active 刷成现在，下一句 gap≈0 就不注了）。
-# ⚠️ 这两个常量**必须相等**——不相等就又漏出盲区。测试里有一条专门盯着
-#    （`test_no_gap_between_the_two_blocks`）。
+# 当前会话过期时立即切到「上次聊过」，两者之间不能留空档。
 PREV_SESSION_NOTE_SECONDS = SESSION_STALE_SECONDS
 # 「上次聊过」最多带几条当时的事件（整场搬进来会挤上下文，只要够唤起记忆就行）
 PREV_SESSION_EVENTS_MAX = 2
@@ -78,62 +48,24 @@ _STICKER_OFF_RE = re.compile(r"(别|不要|不用|少)(再)?(发|用)?(表情包
 _lock = threading.Lock()
 
 # ==================== 存储 ====================
-# 一个会话一个文件（2026-10-09）：跟短期记忆/聊天落盘同一套路，理由也一样——
-# 每次读写只碰一个会话（O(1)），人工查看方便，删某人的记录＝删一个文件。
-# 旧单文件 session.json 首次运行自动拆分，原件改名 .migrated 留档。
-
 _migrated = False
 
 
 def _file_for(user_id: str) -> Path:
-    """某个会话的文件。id 只可能是 QQ 号/群号，仍然过滤一遍防路径穿越。"""
-    name = re.sub(r"[^\w.-]", "_", str(user_id))
-    return SESSION_DIR / f"{name}.json"
-
-
-def _read_json(path: Path):
-    """读一个 JSON 文件；缺失/空/坏 → None。"""
-    if not path.exists():
-        return None
-    try:
-        content = path.read_text(encoding="utf-8").strip()
-        return json.loads(content) if content else None
-    except (json.JSONDecodeError, OSError):
-        return None
+    return _storage.session_file(SESSION_DIR, user_id)
 
 
 def _write_json(path: Path, data) -> None:
-    """写 JSON 文件（先写 .tmp 再 replace，避免写一半被读到半个文件）。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _storage.write_json(path, data, indent=2, temp_suffix=".json.tmp")
 
 
 def _ensure_migrated() -> None:
-    """把旧的单文件 session.json 拆成一人一个文件（只跑一次，原件改名存档，不删）。"""
     global _migrated
     if _migrated:
         return
     _migrated = True
-    if not SESSION_MEMORY_FILE.exists():
-        return
-    data = _read_json(SESSION_MEMORY_FILE)
-    if not isinstance(data, dict):
-        return
-    n = 0
     try:
-        for uid, sess in data.items():
-            if not isinstance(sess, dict) or not sess:
-                continue
-            f = _file_for(uid)
-            if f.exists():      # 已经拆过就别覆盖
-                continue
-            _write_json(f, sess)
-            n += 1
-        archived = archive_legacy_file(SESSION_MEMORY_FILE)
-        print(f"[会话记忆] 旧单文件已拆分：{n} 个会话 → {SESSION_DIR}"
-              f"（原件存为 {archived.name}）")
+        _storage.split_sessions(SESSION_MEMORY_FILE, SESSION_DIR, dict, _write_json, "会话记忆")
     except OSError as e:
         print(f"⚠️ 会话记忆拆分失败（退回旧单文件读，不影响聊天）: {e}")
 
@@ -154,13 +86,7 @@ def use_storage(root) -> None:
 def _load() -> dict:
     """**调试/兼容**用：合并所有会话（生产路径不用它，只用 `_raw_session`）。"""
     _ensure_migrated()
-    out = {}
-    if SESSION_DIR.exists():
-        for f in SESSION_DIR.glob("*.json"):
-            v = _read_json(f)
-            if isinstance(v, dict) and v:
-                out[f.stem] = v
-    return out
+    return _storage.load_sessions(SESSION_DIR, dict)
 
 
 def _raw_session(user_id: str) -> dict:
@@ -174,41 +100,31 @@ def _raw_session(user_id: str) -> dict:
     return sess if isinstance(sess, dict) else {}
 
 
-def session_gap_seconds(user_id: str) -> float | None:
-    """距这个会话上次活动过了多少秒；没有记录 / 时间戳缺失或坏掉 → None。"""
-    last = str(_raw_session(user_id).get("last_active") or "")
-    if not last:
+def _elapsed(timestamp: str, now: datetime | None = None) -> float | None:
+    if not timestamp:
         return None
     try:
-        return (datetime.now() - datetime.fromisoformat(last)).total_seconds()
+        return ((now or datetime.now()) - datetime.fromisoformat(timestamp)).total_seconds()
     except (ValueError, TypeError):
         return None
+
+
+def _session_gap(session: dict) -> float | None:
+    return _elapsed(str(session.get("last_active") or ""))
+
+
+def session_gap_seconds(user_id: str) -> float | None:
+    """上次活动距今的秒数；缺失或损坏的时间戳返回 None。"""
+    return _session_gap(_raw_session(user_id))
 
 
 def get_session(user_id: str) -> dict:
-    """读取某用户的会话状态。没有、或已冷场时返回空会话。
-
-    冷场判定（2026-10-10 改）：**按"距上一条消息"（last_active）**，阈值 3 小时。
-    停几小时没说话 = 这一场已经过去了（见 SESSION_STALE_SECONDS 的说明）。
-    旧写法按"话题年龄"（topic_since, 24h），对"聊一阵停一阵"的日常太宽松。
-
-    ⚠️ **拿不到时间戳的一律按冷场处理**（老记录/手改记录没有时间字段）。
-    旧写法是 `if last:` 才做判定——缺字段的记录**直接跳过检查、永久免疫**。2026-09-27 查过
-    线上 106 条都有该字段，所以还没炸；但那是运气不是设计，随手动改数据随时会踩。
-    """
-    sess = _raw_session(user_id)
-    if not sess:
+    """冷场或无法确定上次活动时间时返回空会话。"""
+    session = _raw_session(user_id)
+    gap = _session_gap(session)
+    if gap is None or gap > SESSION_STALE_SECONDS:
         return {"topic": "", "events": [], "last_active": ""}
-    last = str(sess.get("last_active") or "")
-    if not last:
-        return {"topic": "", "events": [], "last_active": ""}
-    try:
-        gap = (datetime.now() - datetime.fromisoformat(last)).total_seconds()
-    except (ValueError, TypeError):
-        return {"topic": "", "events": [], "last_active": ""}
-    if gap > SESSION_STALE_SECONDS:
-        return {"topic": "", "events": [], "last_active": ""}
-    return sess
+    return session
 
 
 def actions_note(user_id: str, *, now: datetime | None = None,
@@ -226,11 +142,8 @@ def actions_note(user_id: str, *, now: datetime | None = None,
     now = now or datetime.now()
     parts = []
     for a in actions[-MAX_LAST_ACTIONS:]:
-        try:
-            age = (now - datetime.fromisoformat(str(a.get("t") or ""))).total_seconds()
-        except (ValueError, TypeError):
-            continue
-        if age < 0 or age > max_age:
+        age = _elapsed(str(a.get("t") or ""), now)
+        if age is None or age < 0 or age > max_age:
             continue
         kind = str(a.get("kind") or "")
         detail = str(a.get("detail") or "").strip()
@@ -252,11 +165,8 @@ def last_song(user_id: str, *, now: datetime | None = None) -> str:
     for action in reversed(actions):
         if action.get("kind") not in SONG_ACTIONS or not action.get("ok"):
             continue
-        try:
-            age = (now - datetime.fromisoformat(action["t"])).total_seconds()
-        except (KeyError, ValueError, TypeError):
-            continue
-        if 0 <= age <= 600:
+        age = _elapsed(action.get("t"), now)
+        if age is not None and 0 <= age <= 600:
             return str(action.get("detail") or "")
     return ""
 
@@ -275,9 +185,7 @@ def clear_last_song(user_id: str) -> None:
 def _write_action_log(user_id: str, record: dict) -> None:
     """动作流水（审计用，不参与注入）。失败静默，不影响聊天。"""
     try:
-        ACTION_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(ACTION_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"user": user_id, **record}, ensure_ascii=False) + "\n")
+        _storage.append_jsonl(ACTION_LOG_FILE, {"user": user_id, **record})
     except OSError:
         pass
 
@@ -330,26 +238,18 @@ def clear_voice_preference(user_id: str) -> None:
             _write_json(_file_for(user_id), sess)
 
 
-def voice_preference_active(user_id: str, *, now: datetime | None = None) -> bool:
+def _voice_seconds_left(user_id: str, now: datetime | None) -> float:
     until = str(_raw_session(user_id).get("voice_pref_until") or "")
-    if not until:
-        return False
-    try:
-        return datetime.fromisoformat(until) > (now or datetime.now())
-    except (ValueError, TypeError):
-        return False
+    return -(_elapsed(until, now) or 0.0)
+
+
+def voice_preference_active(user_id: str, *, now: datetime | None = None) -> bool:
+    return _voice_seconds_left(user_id, now) > 0
 
 
 def voice_preference_note(user_id: str, *, now: datetime | None = None) -> str:
-    """短期语音模式给主模型的事实提示（不含“该怎么用”的包装语）。"""
-    until = str(_raw_session(user_id).get("voice_pref_until") or "")
-    if not until:
-        return ""
-    now = now or datetime.now()
-    try:
-        left = (datetime.fromisoformat(until) - now).total_seconds()
-    except (ValueError, TypeError):
-        return ""
+    """给主模型提示用户明确要求的语音模式及剩余时间。"""
+    left = _voice_seconds_left(user_id, now)
     if left <= 0:
         return ""
     return f"对方最近明确希望你用语音说话（还剩约 {max(1, int(left // 60) + 1)} 分钟）"
@@ -372,27 +272,14 @@ def note_modality_feedback(user_id: str, user_msg: str) -> None:
 
 
 def previous_session_note(user_id: str, *, include_when: bool = True) -> str:
-    """隔得够久（> `PREV_SESSION_NOTE_SECONDS`，**与话题消散同为 3h**）时，给一条带时间的
-    「上次聊过」提示；否则空串。
-
-    ⚠️ 这个阈值**必须和 `SESSION_STALE_SECONDS` 相等**（2026-10-16 改）。
-    原来它单独是 12h，中间 3~12h 就成了盲区：第 8 块已经不注、第 9 块还没到，
-    实测线上 54 个会话落在那儿。现在对齐——**一场满 3 小时就算过去了，同时降级成「上次聊过」**。
-
-    ⚠️ **必须在 probe_session 之前调用**：probe 会把这条记录的 last_active
-    改写成"现在"，之后再问就永远得到"没过期"。
-
-    为什么需要它：过期会话原来是**静默丢掉**的（get_session 直接返回空）——
-    时间戳只决定了"丢不丢"，没决定"怎么定性"，于是她连"上次你不是说要加粉丝群吗"
-    都说不出来。这里补上后半句：**不丢，但把时间说出来**，让她知道那是隔了多久的旧事。
-    """
+    """冷场后提醒上次话题。必须先于 probe_session 读取，避免活动时间被刷新。"""
     sess = _raw_session(user_id)
     topic = str(sess.get("topic") or "").strip()
     events = [e.strip() for e in (sess.get("events") or [])
               if isinstance(e, str) and e.strip()][-PREV_SESSION_EVENTS_MAX:]
     if not topic and not events:
         return ""
-    gap = session_gap_seconds(user_id)
+    gap = _session_gap(sess)
     if gap is not None and gap <= PREV_SESSION_NOTE_SECONDS:
         return ""   # 没隔够久 → 不提示（话题可能已按 3h 消散，但那不算"旧事重提"）
     when = f"{humanize_gap(gap)}前" if (include_when and gap is not None) else ""
@@ -423,28 +310,16 @@ def set_mood(user_id: str, mood: str, *, now: datetime | None = None) -> None:
 
 
 def mood_note(user_id: str) -> str:
-    """当下情绪的注入文本；超过 3 小时（或没有）返回空串。
-
-    注入位置**紧挨用户消息**（跟【当前时间】一样放尾部）——它只影响这一轮语气，
-    不该跟【会话记忆】那类中段内容混在一起。
-    """
+    """当前情绪放在用户消息前，过期后不再提示。"""
     sess = _raw_session(user_id)
     mood = str(sess.get("mood") or "").strip()
     if not mood:
         return ""
-    at = str(sess.get("mood_at") or "")
-    gap = ""
-    if at:
-        try:
-            secs = (datetime.now() - datetime.fromisoformat(at)).total_seconds()
-        except (ValueError, TypeError):
-            secs = None
-        if secs is not None and secs > MOOD_STALE_SECONDS:
-            return ""
-        if secs is not None:
-            g = humanize_gap(secs)
-            if g:
-                gap = f"（{g}前说的）"
+    seconds = _elapsed(str(sess.get("mood_at") or ""))
+    if seconds is not None and seconds > MOOD_STALE_SECONDS:
+        return ""
+    age = humanize_gap(seconds) if seconds is not None else ""
+    gap = f"（{age}前说的）" if age else ""
     return inj.T("mood", mood=mood, gap=gap)
 
 
@@ -585,8 +460,7 @@ async def _llm(client, prompt: str, max_tokens: int = 360, temperature: float = 
 # ==================== 更新会话（每轮对话后调用） ====================
 
 # 「同一件事换了个说法」的去重阈值（二字重合度）。
-# 实测（2026-10-16）：用户 1620265686 的事件表里躺着**三条要说晚安语音**——
-#   「用户让灰泽满发晚安语音」／「用户再次要求发晚安语音」／「用户再次要求灰泽满发晚安语音」
+# 同一个请求可能被模型用不同措辞重复记录。
 # 原来的判据是 `new_event not in events`（**字符串完全相等**），换个说法就进得去。
 # 事件本来就是"一句话描述"，模型每轮措辞都会飘 —— 精确比对几乎等于没去重，
 # 而这 6 个格子是全库共用的，三条重复等于一半被浪费。
@@ -640,6 +514,102 @@ def _now_label(now: datetime | None = None) -> str:
     return f"{now.strftime('%Y-%m-%d')} 周{_WEEKDAYS[now.weekday()]} {now.strftime('%H:%M')}（{period}）"
 
 
+def normalize_turn_fields(parsed: dict) -> dict:
+    """把模型输出的本轮字段收口成统一形状（旧 probe 与理解前置共用）。"""
+    topic = str(parsed.get("topic", "")).strip()
+    if topic.lower() in ("null", "none"):
+        topic = ""
+    parsed["topic"] = topic
+    changed = bool(parsed.get("topic_changed"))
+    parsed["topic_changed"] = changed
+    new_event = parsed.get("new_event")
+    if isinstance(new_event, str):
+        new_event = new_event.strip()
+        if new_event.lower() in ("null", "none"):
+            new_event = None
+    else:
+        new_event = None
+    parsed["new_event"] = new_event
+    mood = parsed.get("mood")
+    mood = mood.strip() if isinstance(mood, str) else ""
+    if mood.lower() in ("null", "none"):
+        mood = ""
+    parsed["mood"] = mood
+    raw_entities = parsed.get("entities")
+    entities: list = []
+    if isinstance(raw_entities, list):
+        for item in raw_entities:
+            s = str(item or "").strip()
+            if s and s.lower() not in ("null", "none") and len(s) <= 20 and s not in entities:
+                entities.append(s)
+    parsed["entities"] = entities[:3]
+    speech_act = str(parsed.get("speech_act") or "").strip().lower()
+    if speech_act not in {
+        "literal_question", "factual_statement", "request", "complaint",
+        "tease", "anticipation", "roleplay", "other",
+    }:
+        speech_act = ""
+    parsed["speech_act"] = speech_act
+    for key in ("target", "scene", "proposition", "pragmatic_note", "implied_stance"):
+        val = parsed.get(key)
+        parsed[key] = val.strip() if isinstance(val, str) else ""
+        if parsed[key].lower() in ("null", "none"):
+            parsed[key] = ""
+    try:
+        conf = float(parsed.get("pragmatic_confidence") or 0)
+    except (TypeError, ValueError):
+        conf = 0.0
+    parsed["pragmatic_confidence"] = max(0.0, min(1.0, conf))
+    ex = parsed.get("expanded_query")
+    if isinstance(ex, str):
+        ex = ex.strip()
+        if ex.lower() in ("null", "none"):
+            ex = ""
+    else:
+        ex = ""
+    parsed["expanded_query"] = ex if 0 < len(ex) <= 80 else ""
+    return parsed
+
+
+def apply_understanding_state(user_id: str, parsed: dict, *, prev: dict | None = None) -> None:
+    """按既有规则把一轮理解里的话题/事件/情绪写回会话状态。"""
+    prev = get_session(user_id) if prev is None else prev
+    prev_topic = str(prev.get("topic") or "")
+    changed = bool(parsed.get("topic_changed"))
+    topic = str(parsed.get("topic") or "").strip()
+    new_event = parsed.get("new_event")
+    mood = str(parsed.get("mood") or "").strip()
+    events = [] if changed else list(prev.get("events", []))
+    if new_event and not _is_duplicate_event(new_event, events):
+        events.append(new_event)
+    events = events[-MAX_EVENTS_PER_SESSION:]
+    last_actions = list(prev.get("last_actions") or [])[-MAX_LAST_ACTIONS:]
+    voice_pref_until = str(prev.get("voice_pref_until") or "")
+    with _lock:
+        prev_since = str(prev.get("topic_since") or "")
+        if not changed and prev_since:
+            topic_since = prev_since
+        else:
+            topic_since = datetime.now().isoformat()
+        now_iso = datetime.now().isoformat()
+        record = {
+            "topic": topic or prev_topic,
+            "events": events,
+            "last_active": now_iso,
+            "topic_since": topic_since,
+            "last_actions": last_actions,
+        }
+        if voice_pref_until:
+            record["voice_pref_until"] = voice_pref_until
+        if mood:
+            record["mood"] = mood
+            record["mood_at"] = now_iso
+        elif prev.get("mood"):
+            record["mood"] = str(prev.get("mood"))
+            record["mood_at"] = str(prev.get("mood_at") or "")
+        _write_json(_file_for(user_id), record)
+
+
 async def probe_session(user_id: str, user_msg: str, history_text: str, client,
                         debug: bool = False, now: datetime | None = None,
                         is_group: bool = False, group_addressed: bool = True):
@@ -682,98 +652,15 @@ async def probe_session(user_id: str, user_msg: str, history_text: str, client,
     except json.JSONDecodeError:
         return (expanded, {}) if debug else expanded
 
-    topic = str(parsed.get("topic", "")).strip()
-    if topic.lower() in ("null", "none"):
-        topic = ""  # 兜底：模型把"无话题"写成字符串 null 时不存
-    changed = bool(parsed.get("topic_changed"))
-    new_event = parsed.get("new_event")
-    if new_event and isinstance(new_event, str):
-        new_event = new_event.strip()
-    # 当下情绪（2026-10-10 从长期记忆搬到这里）：只在这一轮确实读出情绪时覆盖。
-    mood = parsed.get("mood")
-    mood = mood.strip() if isinstance(mood, str) else ""
-    if mood.lower() in ("null", "none"):
-        mood = ""
-    # 关联实体（2026-10-20）：作品/作者/地点/动物的专名，供【关联背景】沿边走。
-    # 这里只做形状收口（list[str]、去空、≤3、单个 ≤20 字）；认不认识、怎么展开由 retrieval 决定。
-    raw_entities = parsed.get("entities")
-    entities: list = []
-    if isinstance(raw_entities, list):
-        for item in raw_entities:
-            s = str(item or "").strip()
-            if s and s.lower() not in ("null", "none") and len(s) <= 20 and s not in entities:
-                entities.append(s)
-    parsed["entities"] = entities[:3]
-
-    # 语用注释（2026-10-31）：不只判“聊什么”，还要判“这句话在干什么”。
-    # 只收白名单值；普通陈述不产生 pragmatic_note，避免把每句话都注成玩笑。
-    speech_act = str(parsed.get("speech_act") or "").strip().lower()
-    if speech_act not in {
-        "literal_question", "factual_statement", "request", "complaint",
-        "tease", "anticipation", "roleplay", "other",
-    }:
-        speech_act = ""
-    parsed["speech_act"] = speech_act
-    for key in ("target", "scene", "proposition", "pragmatic_note", "implied_stance"):
-        val = parsed.get(key)
-        parsed[key] = val.strip() if isinstance(val, str) else ""
-        if parsed[key].lower() in ("null", "none"):
-            parsed[key] = ""
-    try:
-        conf = float(parsed.get("pragmatic_confidence") or 0)
-    except (TypeError, ValueError):
-        conf = 0.0
-    parsed["pragmatic_confidence"] = max(0.0, min(1.0, conf))
-
-    # 转话题：清空旧事件，起新话题
-    events = [] if changed else list(prev.get("events", []))
-    if new_event and new_event != "null" and not _is_duplicate_event(new_event, events):
-        events.append(new_event)
-    events = events[-MAX_EVENTS_PER_SESSION:]
-    # 动作回执由执行层写在对话之后；probe 每轮重写 session，必须原样带上，
-    # 否则下一轮主模型看不到“上一轮发过表情包/语音”。
-    last_actions = list(prev.get("last_actions") or [])[-MAX_LAST_ACTIONS:]
-    voice_pref_until = str(prev.get("voice_pref_until") or "")
-
-    with _lock:
-        # topic_since = **这个话题是什么时候开始的**（2026-10-05 加）。
-        # 为什么需要：last_active 每轮都刷新，所以它只等于"距上一条消息多久"，
-        # **不表示"这个话题有多旧"**。没有它，模型就算拿到时间也无法判断
-        # "这场对话是不是早就结束了"——它看不到话题的年龄。
-        # 话题延续（changed=False）时**保持不变**，转话题时才重置。
-        prev_since = str(prev.get("topic_since") or "")
-        if not changed and prev_since:
-            topic_since = prev_since
-        else:
-            topic_since = datetime.now().isoformat()
-        now_iso = datetime.now().isoformat()
-        record = {
-            "topic": topic or prev_topic,
-            "events": events,
-            "last_active": now_iso,
-            "topic_since": topic_since,
-            "last_actions": last_actions,
-        }
-        if voice_pref_until:
-            record["voice_pref_until"] = voice_pref_until
-        # mood 只在读出情绪时覆盖；没读出就沿用上一轮的（直到 3h 自然消散）。
-        # 注意：cold session 时 prev 是空的 → 旧 mood 也随之丢弃，符合"和话题一起消散"。
-        if mood:
-            record["mood"] = mood
-            record["mood_at"] = now_iso
-        elif prev.get("mood"):
-            record["mood"] = str(prev.get("mood"))
-            record["mood_at"] = str(prev.get("mood_at") or "")
-        _write_json(_file_for(user_id), record)
+    parsed = normalize_turn_fields(parsed)
+    apply_understanding_state(user_id, parsed, prev=prev)
 
     # 检索 query 扩充：短消息（≤4字）或指代性消息（必须结合话题才能懂，如"能读给我听听吗"）
     # 时，用模型补全的完整句做检索——否则指代性消息检索不到任何记忆（曾导致"念乌色月"时模型没
     # 记忆注入、只能编造内容）。
     ex = parsed.get("expanded_query")
-    if ex and isinstance(ex, str):
-        ex = ex.strip()
-        if 0 < len(ex) <= 80 and ex != msg:
-            expanded = ex
+    if ex and ex != msg:
+        expanded = ex
     return (expanded, parsed) if debug else expanded
 
 
@@ -785,6 +672,8 @@ _EMOJI_RANGES = [
     (0x1F300, 0x1F5FF),  # 符号/图形
     (0x1F680, 0x1F6FF),  # 交通/地图
     (0x1F900, 0x1F9FF),  # 补充表情
+    (0x1FA70, 0x1FAFF),  # 扩展象形符号（如融化脸）
+    (0x1F1E6, 0x1F1FF),  # 旗帜的区域指示符
     (0x2600, 0x27BF),    # 杂项符号
     (0xFE00, 0xFE0F),    # 变体选择符
     (0x200D, 0x200D),    # 零宽连接符（复合 emoji）
@@ -800,11 +689,8 @@ def is_emoji_msg(msg: str) -> bool:
     text = (msg or "").strip()
     if not text:
         return False
-    # QQ 表情码（[表情：xxx]）
-    if text.startswith("[表情：") and text.endswith("]"):
-        return True
-    # 纯 emoji / 符号
-    for ch in text:
+    # 移去完整 QQ 表情后逐字检查，保留同条或同批消息里的正文。
+    for ch in QQ_FACE_TOKEN.sub("", text):
         cp = ord(ch)
         if not any(lo <= cp <= hi for lo, hi in _EMOJI_RANGES) and not ch.isspace():
             return False
@@ -831,15 +717,9 @@ def build_session_context(user_id: str) -> str:
     # 话题年龄：优先 topic_since；老记录没这个字段就退回 last_active
     # （那等于"距上次说话多久"，比话题真实年龄小，但聊胜于无）
     since = str(sess.get("topic_since") or sess.get("last_active") or "")
-    age = ""
-    if since:
-        try:
-            secs = (datetime.now() - datetime.fromisoformat(since)).total_seconds()
-            g = humanize_gap(secs)
-            if g:
-                age = f"（这个话题是{g}前开始的）"
-        except (ValueError, TypeError):
-            age = ""
+    elapsed = _elapsed(since)
+    label = humanize_gap(elapsed) if elapsed is not None else ""
+    age = f"（这个话题是{label}前开始的）" if label else ""
     parts = []
     if topic:
         parts.append(f"话题：{topic}{age}")

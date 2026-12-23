@@ -17,6 +17,7 @@ from .retrieval_context import CONTEXT_GUIDANCE, MATERIAL_SOURCES, RetrievalCont
 from .song_requests import parse_song_request
 from .term_hints import terms_hint_block
 from .turn_understanding import parse_understanding
+from . import web_lookup
 
 _legendary_cache = None
 
@@ -186,6 +187,7 @@ _ANSWER_SCOPES = frozenset({"conversation", "general_task"})
 
 RESPONSE_TASK_PROMPT = """【本轮任务与回答范围】
 不依赖候选内容，只根据用户原话和最近对话，判断本轮实际要问、聊或处理什么，以及互动对象是谁。
+同一批连发要按先后一起理解，后面的补充、改口或取消会改变前面的请求；表情可表达语气。
 先绑定人物，再写实际需求：understanding.focus只能是character/user/third_party/shared/general/unclear；
 focus_text简述实际焦点和人物，request写本轮真正要回应什么，exclusions列仅被排除的用途，
 premises列待核实前提；疑问、假设或用户转述的前提不能当作既成事实，task也不能把它们写成事实。
@@ -196,6 +198,8 @@ focus_text至多160字，request至多320字；exclusions/premises各至多6条�
 third_parties至多6人、name至多64字、evidence至多240字。
 task用一句话说明实际任务，scope只取conversation或general_task；输出结构见末尾唯一合同，不输出推理过程。
 task保留主体、否定和引用边界，不回答问题、不猜库里有什么，也不判断资料存在哪个来源。
+asks_personal_choice 仅在本轮询问角色本人的喜好、一贯选择或习惯反应，或请角色用自己的判断替用户挑选、推荐时填 true。
+用户把选择交给角色就可以，不必明说“照你的口味”，这种请求属 conversation。闲聊、笼统评价、只问某次行动、只谈别人或用户自己，以及按客观条件执行的通用任务填 false。
 - conversation：默认范围。角色日常、个人事实、用户历史、自然联想或普通聊天均用它；
   未知对象或含义不清时也用conversation，不可只凭知识问句的形态断定是通用任务。
 - general_task：只有明确是通用知识建议、操作求助或文本处理，且完成它不需要角色本人或当前用户的个人背景时才选。
@@ -203,21 +207,28 @@ task保留主体、否定和引用边界，不回答问题、不猜库里有什�
 范围不等于必须注入资料，具体材料会在下一步分别核对。行为判定与任务判定独立。"""
 
 
-def _context_output_contract(song_text: str) -> str:
-    schema = {"behavior": None, "same_request": {"what": "", "count": 1}, "reminder": None,
-              "task": "一句话说明本轮实际任务", "scope": "conversation",
-              "understanding": {"focus": "unclear", "focus_text": "本轮实际焦点和人物",
-                                "request": "本轮实际需求", "exclusions": [],
-                                "premises": [], "third_parties": []}}
+def _context_output_contract(song_text: str, search_enabled: bool = False,
+                             include_understanding: bool = True) -> str:
+    schema = {"behavior": None, "same_request": {"what": "", "count": 1}, "reminder": None}
+    if include_understanding:
+        schema.update({
+            "task": "一句话说明本轮实际任务", "scope": "conversation", "asks_personal_choice": False,
+            "understanding": {"focus": "unclear", "focus_text": "本轮实际焦点和人物",
+                              "request": "本轮实际需求", "exclusions": [],
+                              "premises": [], "third_parties": []}})
     if song_text:
         schema["song_request"] = None
-    return ("【唯一输出合同】\n" + json.dumps(schema, ensure_ascii=False)
-            + "\n以上字段全部必须出现；behavior只能填提供的行为name或null，scope只能填conversation或general_task。"
-              "按前述判据填写各字段，只输出一个完整JSON对象，不要代码围栏、解释或推理过程。")
+    if search_enabled and include_understanding:
+        schema["web_search"] = None
+    tail = ("\n以上字段全部必须出现；behavior只能填提供的行为name或null"
+            + ("，scope只能填conversation或general_task。" if include_understanding else "。")
+            + "按前述判据填写各字段，只输出一个完整JSON对象，不要代码围栏、解释或推理过程。")
+    return "【唯一输出合同】\n" + json.dumps(schema, ensure_ascii=False) + tail
 
 
 def _parse_l3_fields(parsed: dict, names: set, now: datetime.datetime, *, contextual: bool,
-                     song_text: str, raw_text: str = "", history: str = "") -> dict:
+                     song_text: str, raw_text: str = "", history: str = "",
+                     include_understanding: bool = True) -> dict:
     raw_behavior = parsed.get("behavior")
     if isinstance(raw_behavior, str) and raw_behavior.strip() == "null":
         raw_behavior = None
@@ -227,7 +238,7 @@ def _parse_l3_fields(parsed: dict, names: set, now: datetime.datetime, *, contex
     result = {"behavior": behavior if behavior in names else "",
               "same_request": _parse_same_request(parsed.get("same_request")),
               "reminder": _parse_reminder(parsed.get("reminder"), now)}
-    if contextual:
+    if contextual and include_understanding:
         raw_task, raw_scope = parsed.get("task"), parsed.get("scope")
         task = raw_task.strip() if isinstance(raw_task, str) else ""
         scope = raw_scope.strip() if isinstance(raw_scope, str) else ""
@@ -239,6 +250,12 @@ def _parse_l3_fields(parsed: dict, names: set, now: datetime.datetime, *, contex
             task=task if valid_task else "", scope=scope if valid_task else "",
             needs=sorted(MATERIAL_SOURCES) if valid_task else [], needs_ok=valid_task,
             understanding=understanding, understanding_ok=understanding is not None,
+            asks_personal_choice=parsed.get("asks_personal_choice") is True,
+        )
+    elif contextual:
+        result.update(
+            behavior=behavior if valid_behavior and behavior in names else "",
+            classification_ok=valid_behavior,
         )
     if song_text:
         result["song_request"] = parse_song_request(parsed.get("song_request"), song_text)
@@ -256,7 +273,8 @@ def _ground_behavior(result: dict, requires_third_party: set) -> dict:
 
 async def classify_l3(deepseek_client, user_msg: str, history_text: str,
                       behaviors: list, now: datetime.datetime | None = None, *,
-                      context: RetrievalContext | None = None, song_text: str = "") -> dict:
+                      context: RetrievalContext | None = None, song_text: str = "",
+                      include_understanding: bool = True) -> dict:
     """一次调用判出：行为名（0/1 个）+ 连续索要轮数 + 可选定时提醒。
 
     返回 {"behavior": str, "same_request": {...}, "reminder": {...}|None}；
@@ -269,14 +287,15 @@ async def classify_l3(deepseek_client, user_msg: str, history_text: str,
        输出的 `phrases` 字段、`phrase_groups` 参数、`PHRASE_SECTION` 全部拆掉。
        留着死字段只会浪费 token、并给 JSON 输出添乱（踩过：加字段后 40 token 截断过 JSON）。
        现在 `history_text` 由调用方传**带时间标签**的版本（`[昨天 17:11｜28小时前] 用户：…`），
-       same_request 靠它判断"是不是同一场对话内的连续索要"；reminder 也用它合并不同轮次的提醒任务与钟点。
+       same_request 靠它判断"是不是同一场对话内的连续索要"；reminder 也靠它把分几次说的
+       任务、时段和钟点拼成一个完整请求。
     """
     now = now or datetime.datetime.now().astimezone()
     empty = {"behavior": "", "same_request": {"what": "", "count": 1}, "reminder": None}
     if context is not None:
         empty["classification_ok"] = False
         empty.update(needs=[], needs_ok=False, task="", scope="",
-                     understanding=None, understanding_ok=False)
+                     understanding=None, understanding_ok=False, asks_personal_choice=False)
     if not user_msg:
         return empty
 
@@ -295,6 +314,7 @@ async def classify_l3(deepseek_client, user_msg: str, history_text: str,
                 line += f"\n    例：{u}"
         defs.append(line)
 
+    search_enabled = context is not None and web_lookup.enabled() and include_understanding
     template = _BEHAVIOR_CLASSIFY_BODY if context is not None else BEHAVIOR_CLASSIFY_PROMPT
     prompt = template.format(
         behavior_defs="\n".join(defs) or "（无）",
@@ -305,7 +325,10 @@ async def classify_l3(deepseek_client, user_msg: str, history_text: str,
     if context is not None:
         prompt += "\n\n【本轮共用语境】\n" + context.note()
         prompt += "\n" + CONTEXT_GUIDANCE
-        prompt += "\n\n" + RESPONSE_TASK_PROMPT
+        if include_understanding:
+            prompt += "\n\n" + RESPONSE_TASK_PROMPT
+            if search_enabled:
+                prompt += "\n\n" + web_lookup.SEARCH_PLAN_PROMPT
     if song_text:
         prompt += (
             '\n\n【点歌判定】在同一个 JSON 添加 "song_request"。'
@@ -326,7 +349,7 @@ async def classify_l3(deepseek_client, user_msg: str, history_text: str,
             '\n用户本人正文：' + json.dumps(song_text, ensure_ascii=False)
         )
     if context is not None:
-        prompt += "\n\n" + _context_output_contract(song_text)
+        prompt += "\n\n" + _context_output_contract(song_text, search_enabled, include_understanding)
     original_prompt = prompt
     result = empty.copy()
     seen_fields = set()
@@ -350,25 +373,33 @@ async def classify_l3(deepseek_client, user_msg: str, history_text: str,
             content = extract_chat_content(resp)
             parsed = parse_json_object(_repair_llm_json(content))
             incoming = _parse_l3_fields(parsed, names, now, contextual=context is not None,
-                                       song_text=song_text, raw_text=user_msg, history=history_text)
+                                       song_text=song_text, raw_text=user_msg, history=history_text,
+                                       include_understanding=include_understanding)
         except (ValueError, TypeError, KeyError, RuntimeError, AttributeError, IndexError) as error:
             reason = f"不是完整JSON对象：{type(error).__name__}"
         else:
             if context is None:
                 return incoming
+            if not include_understanding:
+                return _ground_behavior(incoming, required_participants)
             if incoming["classification_ok"] and not result["classification_ok"]:
                 result.update(behavior=incoming["behavior"], classification_ok=True)
             if incoming["needs_ok"] and not result["needs_ok"]:
                 for key in ("task", "scope", "needs", "needs_ok"):
                     result[key] = incoming[key]
             if incoming["understanding_ok"] and not result["understanding_ok"]:
-                result.update(understanding=incoming["understanding"], understanding_ok=True)
+                result.update(understanding=incoming["understanding"], understanding_ok=True,
+                              asks_personal_choice=incoming["asks_personal_choice"])
             for key in ("same_request", "reminder", "song_request"):
                 if key in parsed and key in incoming and key not in seen_fields:
                     result[key] = incoming[key]
                     seen_fields.add(key)
             invalid_understanding = "understanding" in parsed and not incoming["understanding_ok"]
             if incoming["needs_ok"] and not invalid_understanding:
+                if search_enabled and result["understanding_ok"]:
+                    plan = web_lookup.parse_plan(parsed.get("web_search"), user_msg, history_text[-1400:])
+                    if plan is not None:
+                        result["web_search"] = plan
                 return _ground_behavior(result, required_participants)
             reason = ("understanding结构或第三人原文依据无效" if invalid_understanding else
                       "缺少非空字符串task或合法scope")

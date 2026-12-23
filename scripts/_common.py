@@ -45,16 +45,25 @@ ENV_FILE = PROJECT_ROOT / ".env.prod"
 #    （constants.py 只 import pathlib，没有别的依赖）。
 import importlib.util as _ilu  # noqa: E402
 
-_spec = _ilu.spec_from_file_location(
-    "_hzm_constants", PROJECT_ROOT / "src" / "plugins" / "chatbot" / "constants.py")
-_c = _ilu.module_from_spec(_spec)
-_spec.loader.exec_module(_c)
+def load_chatbot_data_module(name):
+    """只加载不依赖 NoneBot 的数据模块，避免执行插件包入口。"""
+    path = PROJECT_ROOT / "src" / "plugins" / "chatbot" / f"{name}.py"
+    spec = _ilu.spec_from_file_location(f"_hzm_{name}", path)
+    module = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_c = load_chatbot_data_module("constants")
 
 PERSONA_DIR = _c.PERSONA_DIR
 INJECTION_DIR = _c.INJECTION_DIR
 SYSTEM_PROMPT_FILE = _c.SYSTEM_PROMPT_FILE
 SCHEDULE_FILE = _c.SCHEDULE_FILE
 PREFERENCES_FILE = _c.PREFERENCES_FILE
+PREFERENCE_VECTOR_FILE = _c.PREFERENCE_VECTOR_FILE
+EMBEDDING_MODEL = _c.EMBEDDING_MODEL
+ZHIPU_BASE_URL = _c.ZHIPU_BASE_URL
 CORE_STORIES_FILE = _c.CORE_STORIES_FILE
 TERMS_FILE = _c.TERMS_FILE
 BEHAVIORS_FILE = _c.BEHAVIORS_FILE

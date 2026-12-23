@@ -22,7 +22,8 @@ BLOCK_FILE = "block.json"                     # 每个注入块文件夹里那�
 
 SYSTEM_PROMPT_FILE = PERSONA_DIR / "core" / "system_prompt.txt"                # 第 1 块·骨架
 SCHEDULE_FILE = INJECTION_DIR / "02_schedule" / "schedule.json"                # 第 2 块 地面真值：她哪天几点播
-PREFERENCES_FILE = INJECTION_DIR / "04_preferences" / "preferences.json"       # 第 4 块（按 keywords 子串命中，不走向量）
+PREFERENCES_FILE = INJECTION_DIR / "04_preferences" / "preferences.json"
+PREFERENCE_VECTOR_FILE = INJECTION_DIR / "04_preferences" / "preference_vectors.json"
 CORE_STORIES_FILE = INJECTION_DIR / "05_core_stories" / "core_stories.json"    # 第 5 块
 TERMS_FILE = INJECTION_DIR / "07_terms" / "terms.json"                         # 第 7 块 名词库：核心词 always + 命中注入
 ASSOCIATIONS_FILE = INJECTION_DIR / "07_terms" / "associations.json"           # 第 7 块 的「关联背景」：实体别名 + 边（不复制事实）
@@ -106,12 +107,20 @@ MODEL_EXTRA_PARAMS = {
     # 第 3 层备用（u-ai.me）：Gemini 3.1 Flash Lite 同属"关不掉思考"那一套，
     # 只能压到 low；caller 还会同时发 thinking=disabled，实测组合后 reasoning=0。
     "gemini-3.1-flash-lite": {"generation_config": {"thinking_level": "low"}},
-    # GLM-5.3-Flash 强制思考、不能关闭；主链降级层只有 400 token，必须压到 low，
-    # 否则 150 token 实测会被思考吃光、正文为空。
+    # GLM-5.3-Flash 的短任务用 low，避免思考耗尽正文额度；s3.ink 使用带前缀的模型名。
     "glm-5.3-flash": {"reasoning_effort": "low"},
+    "z-ai/glm-5.3-flash": {"reasoning_effort": "low"},
     # Agnes 3.0 Flash：官方文档的 Thinking 开关是 chat_template_kwargs.enable_thinking，
     # 只传 thinking=disabled 中转可能不认。显式关掉，避免内心推理漏进正文。
     "agnes-3.0-flash": {"chat_template_kwargs": {"enable_thinking": False}},
+}
+
+# **按模型删除**调用方默认传入的参数（`THINKING_DISABLED` 那套字段）。
+# 与 `MODEL_EXTRA_PARAMS` 相反：那边是往 `extra_body` 里加字段，这里是删掉会直接 400 的字段。
+# - `gemini-2.5-flash`（mzlone.top）：中转实际后端是 GPT-6 系，既不接受
+#   `reasoning_effort="none"`，也不接受 `thinking=disabled`（都会被翻成 none 后 400）。
+MODEL_PARAM_DROPS = {
+    "gemini-2.5-flash": ("reasoning_effort", "extra_body.thinking"),
 }
 
 # 单次请求的超时（秒）。**必须显式设**：openai SDK 默认 600s，而上游偶发"只是卡住不返回"
@@ -172,7 +181,7 @@ CORPUS_TOP_N = 3              # 直播记忆每路取 top（315 条库后 2→3�
 CORPUS_CANDIDATE_N = 6        # 交给 LLM 判的候选条数（实测 6 条判得准，多了反而稀释注意力）
 CORPUS_LEXICAL_EXTRA_N = 6    # 除语义 top-N 外，**按词面沾边**再补几条候选（钩子命中 或 ov≥FLOOR）
 # ⚠️ 为什么要单独一条、且**不看语义分**：要救的恰恰是"语义分低但用户确实提到了"那批——
-#   co9「你直播提过以前喜欢的那个男学霸吗？」对 #42 只有 ov=0.143、sim 不到 0.48，
+#   co9「你不是以前有喜欢的男学霸吗，你直播里说的」对 #42 只有 ov=0.143、sim 不到 0.48，
 #   若补位沿用 _corpus_gate_pass（要求 sim≥0.48），**它正好被挡在外面**（实测：候选只有 7 条、#42 不在里面）。
 # ⚠️ 为什么封顶：ov≥0.12 很松（实测有的 query 能过 29 条），不封会把判定池灌爆
 #   ——§2.3 的判据对比实验量过"候选给多了反而更差"。按 ov 从高到低取。
@@ -214,9 +223,7 @@ WEATHER_BASE_URL = "https://devapi.qweather.com"  # 和风 API Host 根；每项
 WEATHER_CACHE_SECONDS = 3600      # 天气进程内缓存 1 小时，省免费额度
 WEATHER_GEO_CACHE_SECONDS = 86400  # 城市名→LocationID 解析缓存 1 天
 # 方向2 视觉
-# 视觉理解模型：furry.vg · agnes-3.0-flash（原生多模态；`VISION_API_BASE/KEY` 指 furry.vg）。
-# 2026-11-13 全链路切 agnes：主/辅/视觉同一模型；u-ai 的 gemini/glm 视觉通道已不可用。
-# 它不吃“关思考”的额外参数（VISION_EXTRA_PARAMS 无条目），看图正常。
+# 视觉模型的兼容缺省。生产模型和端点由 VISION_MODEL / VISION_API_BASE 指定。
 VISION_MODEL = "agnes-3.0-flash"
 VISION_MAX_TOKENS = 512           # 视觉描述输出上限
 # 各视觉模型的额外参数：glm-4.6v 默认会先推理（可拖到 9s+），必须关掉；
@@ -224,6 +231,7 @@ VISION_MAX_TOKENS = 512           # 视觉描述输出上限
 VISION_EXTRA_PARAMS = {
     "glm-4.6v": {"extra_body": {"thinking": {"type": "disabled"}}},
     "glm-5.3-flash": {"extra_body": {"reasoning_effort": "low"}},
+    "z-ai/glm-5.3-flash": {"extra_body": {"reasoning_effort": "low"}},
     # v4.1 默认思考；看图时思考会吃光 512 额度（实测 818 reasoning、正文空）
     "deepseek-v4.1-flash-1017": {
         "extra_body": {"thinking": {"type": "disabled"}},

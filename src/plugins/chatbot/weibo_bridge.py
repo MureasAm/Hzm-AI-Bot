@@ -105,6 +105,8 @@ def _save_jar(resp_cookies) -> None:
 
 def _load_state() -> dict:
     return _bridge_common.load_state_file(WEIBO_STATE_FILE)
+
+
 def _save_state(state: dict) -> None:
     _bridge_common.save_state_file(WEIBO_STATE_FILE, state)
 # ==================== 字段提取 ====================
@@ -140,25 +142,12 @@ def _extract_post_images(item: dict) -> list:
     return urls
 
 
-def _mid_to_bid(mid: str) -> str:
-    """微博 mid（10 进制）→ bid（base36），用于拼微博正文链接。"""
-    try:
-        n = int(mid)
-    except (ValueError, TypeError):
-        return ""
-    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
-    s = ""
-    while n:
-        n, r = divmod(n, 36)
-        s = chars[r] + s
-    return s or "0"
-
-
 # ==================== 监控主体 ====================
 
 class WeiboMonitor:
     def __init__(self):
         self.uid = get_weibo_uid()
+        self._rss_status = _rsshub.FeedStatus("微博")
         self.state = _load_state()
         self._last_err_warn = 0.0   # 错误/失效提示节流用（时间戳）
         # 基线是否已建（进程内标志，不持久化——每次启动重新对齐，
@@ -198,26 +187,31 @@ class WeiboMonitor:
         return True
 
     async def _fetch_latest_post(self) -> dict:
-        """取最新一条微博，返回 {id, mblogid, text, image_urls, url}。
+        """取最新一条微博，返回 {id, text, image_urls, url, is_repost}。
 
         瞬断（DNS/网络）自动等 5 秒重试一次；响应非 JSON 给明确提示（风控/cookie 失效）。
         """
         try:
-            return await _rsshub.fetch(self.uid, bili=False)
+            post = await _rsshub.fetch(self.uid, bili=False)
         except Exception as exc:
+            reason = self._rss_status.failure(exc)
             if not get_weibo_cookie():
-                raise RuntimeError(f"微博 RSSHub 不可用（{type(exc).__name__}），下轮重试") from exc
-            print(f"⚠️ 微博 RSSHub 不可用（{type(exc).__name__}），回退原接口")
+                raise RuntimeError(f"微博 RSSHub 不可用（{reason}），下轮重试") from exc
+        else:
+            self._rss_status.success(post)
+            return post
         last = None
         for attempt in range(2):
             try:
-                return await self._fetch_post_once()
+                post = await self._fetch_post_once()
+                self._rss_status.fallback(reason, post)
+                return post
             except Exception as e:
                 last = e
                 if attempt == 0:
                     print(f"⚠️ 微博拉取失败，5秒后重试: {str(e)[:100]}")
                     await asyncio.sleep(5)
-        raise last
+        raise RuntimeError(f"RSSHub（{reason}）和原接口均失败：{last}") from last
 
     async def _fetch_post_once(self) -> dict:
         """单次拉取最新一条微博（无重试）。
@@ -278,8 +272,11 @@ class WeiboMonitor:
             raise RuntimeError("微博接口返回了空列表（多半是风控限流；也可能是该 UID 当前无可见微博）")
         item = max(lst, key=lambda row: int(row.get("id") or 0))
         mid = str(item.get("id", "") or "")
-        mblogid = str(item.get("mblogid", "") or "") or _mid_to_bid(mid)
-        url = f"https://weibo.com/{self.uid}/{mblogid}" if mblogid else f"https://weibo.com/u/{self.uid}"
+        if not mid.isascii() or not mid.isdigit() or int(mid) == 0:
+            raise ValueError("微博接口未返回有效 ID")
+        # 缺少短链时直接使用数字 mid，避免把十进制 ID 错当成整串 base36。
+        bid = item.get("mblogid")
+        url = f"https://weibo.com/{self.uid}/{bid}" if bid else f"https://m.weibo.cn/detail/{mid}"
         return {
             "id": mid,
             "text": _extract_post_text(item),
@@ -350,38 +347,18 @@ class WeiboMonitor:
         content = text.strip() or "（图片微博）"
         return f"灰泽满刚刚发了微博哦！\n\n微博内容：{content}\n\n{url}"
 
-    # ---- 私聊广播（与 B站共用逻辑） ----
-
     async def _get_friends(self, bot) -> list:
-        """每次推送都拉最新好友列表（推送本就罕见，确保新加的好友立即能收到）。"""
-        lst = await bot.get_friend_list()
-        friends = [{"user_id": f["user_id"]} for f in lst if f.get("user_id")]
-        ids = [f["user_id"] for f in friends]
-        print(f"[微博] 当前好友 {len(ids)} 人: {ids[:20]}{'…' if len(ids) > 20 else ''}")
-        self.state["friends"] = friends
-        self.state["friends_ts"] = time.time()
+        friends = await _bridge_common.refresh_friends(bot, self.state, "微博")
         _save_state(self.state)
         return friends
 
     async def _push(self, bot, content: str, image_paths: list | None = None,
                     record: bool = True, voice: bool = False) -> None:
-        """私聊广播给全部好友（白名单非空则只发白名单）。
-
-        `voice=True`：TTS **只合成一次**，再按并发上限发给所有人；单好友失败不中断。
-        记忆写入也在 `broadcast_proactive` 里按发送成功逐人做。
-        """
         friends = await self._get_friends(bot)
-        whitelist = get_notify_whitelist()
-        targets = [f for f in friends
-                   if not whitelist or str(f.get("user_id")) in whitelist]
-        if not targets:
-            print("[微博] 无推送目标（好友为空或白名单过滤后为空）")
-            return
-        stats = await broadcast_proactive(
-            bot, [t["user_id"] for t in targets], content,
-            image_paths=image_paths, voice=voice, record=record)
-        mode = "语音/文字" if voice else "文字"
-        print(f"[微博] 已推送 {stats['voice'] + stats['text']}/{len(targets)} 位好友（{mode}）")
+        await _bridge_common.push_to_friends(
+            bot, friends, content, source="微博", whitelist=get_notify_whitelist(),
+            broadcast=broadcast_proactive, image_paths=image_paths, record=record, voice=voice,
+        )
 
 
 # ==================== 启动注册 ====================

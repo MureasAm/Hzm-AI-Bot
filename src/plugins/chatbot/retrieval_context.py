@@ -4,7 +4,7 @@ import json
 
 from .config import aux_model, _get_model_name, extract_chat_content, log_cache_usage
 from .constants import THINKING_DISABLED
-from .llm_json import parse_json_object, selected_indices
+from .llm_json import parse_json_object
 from .turn_understanding import TurnUnderstanding
 
 MATERIAL_SOURCES = frozenset({"corpus", "core_story", "preference", "term",
@@ -30,6 +30,7 @@ class RetrievalContext:
     response_task: str = ""
     response_scope: str = ""
     understanding: TurnUnderstanding | None = None
+    asks_personal_choice: bool = False
 
     @property
     def query(self) -> str:
@@ -47,10 +48,26 @@ class RetrievalContext:
             entities = []
         fields = {key: str(probe.get(key) or "").strip() for key in (
             "topic", "target", "speech_act", "scene", "proposition", "pragmatic_note")}
+        extras: dict = {}
+        if any(key in probe for key in ("task", "scope", "understanding", "asks_personal_choice")):
+            task = str(probe.get("task") or "").strip()
+            scope = str(probe.get("scope") or "").strip()
+            valid_task = bool(task) and scope in {"conversation", "general_task"}
+            understanding = probe.get("understanding")
+            understanding = understanding if isinstance(understanding, TurnUnderstanding) else None
+            extras = {
+                "needs": tuple(sorted(MATERIAL_SOURCES)) if valid_task else (),
+                "response_task": task[:240] if valid_task else "",
+                "response_scope": scope if valid_task else "",
+                "understanding": understanding,
+                "asks_personal_choice": bool(
+                    valid_task and understanding is not None
+                    and probe.get("asks_personal_choice") is True),
+            }
         return cls(str(raw_text or ""), str(resolved_text or ""), str(history or ""),
                    **fields, confidence=confidence,
                    entities=tuple(str(e).strip() for e in entities if isinstance(e, str) and e.strip()),
-                   **flags)
+                   **extras, **flags)
 
     def note(self) -> str:
         # 同一份原话和解释供所有选择步骤使用；历史取尾部，避免指代依据被截掉。
@@ -114,11 +131,12 @@ _POLICY = "你负责为角色对话选择本轮适用的材料，不生成回答
 - core_story：她的重要往事；允许自然联想，但要能帮助回应当前话头，不能随意带出无关自传；最多1条。
   本轮确实讨论该往事中的人物、经历或成长背景时，可采用有范围片段，不要求证明问题全部前提。
   原文只记载过程就只讲过程，不能补成结果；通用操作或仅被引用的文字不能带出无关故事。
-- preference：她的稳定特征、习惯、能力、态度和喜恶；属于当前真正讨论的类别，能帮助她自然接话即可，
-  可以按她的个人品味推荐、用同类别背景接话，不要求材料直接包含提问的完整答案；
-  对她提出的推荐请求本身就可用相关品味确定推荐方向，不必另外说“按你的喜好”。询问她的日常习惯也可保留对应类别的稳定背景，未知细项仍不能编造。
-  但不得推导未记载的具体对象、细节、当前状态或某次行为。不知道的资料可以不取。
-  排除同词异义、惯用语和仅被引用的词；更贴近具体话头的条目优先于泛类。
+- preference：这张卡只记载灰泽满本人一贯的喜好、习惯、能力或态度。先确定本轮用谁的资料完成什么请求。
+  问她本人的日常，或让她拿主意作推荐，可以用她的个人品味，推荐不必明说“按你的喜好”；
+  选择能帮助回答的具体类别，允许只覆盖问题的一部分，保留原文对对象和做法的限定。
+  若本轮要解决用户或第三人自己的事、替别人写话或加工引语，角色同主题的偏好没有这个用途，除非也确实问到了她自己的经验或选择。
+  若只问某个时点实际做没做、做了什么，平时的喜好无论相符或相反都不能核对那一次，keep中不要列入。只有同时确实问到一贯喜好时才按那一部分选。
+  提到同一个东西、语气上可以聊两句、缺少更好资料，都不能单独构成选用理由；可以整路为空。
 - behavior：分类失败后的行为候选；核对互动对象和真正情境，不能因为一句话中有催促词就认作在催她。
 - term：按词条category与释义判断用途；world/person/relation等是世界背景、人物或关系资料，不必具有特殊黑话义。
   本轮正在谈词条描述的实际概念即可，不要求复述词条名，结合usage_triggers和历史核对指代。
@@ -133,8 +151,9 @@ _POLICY = "你负责为角色对话选择本轮适用的材料，不生成回答
 没有合适材料就keep=[]；不需要让每一路都有结果。没取到资料不代表该事从未发生。
 """
 _OUTPUT_CONTRACT = """
-只输出JSON：{"keep":[材料编号],"disputed":[仅event待核对编号],"mentions":{"百科规范名":"原话中的对应原词"}}。
-编号从1开始。disputed中的event作为待核对证据保留，不作事实断言；其他类型不能列入disputed。
+只输出JSON：{"keep":["C1"],"disputed":[],"mentions":{"C1":"原话中的对应原词"}}。
+所有候选均以本批展示的编号引用（如"C1"）。keep和disputed填写编号字符串，mentions的键为已选wiki编号。
+disputed中的event作为待核对证据保留，不作事实断言；其他类型不能列入disputed。
 mentions只用于确实出现于原话的简称/别名对应关系，不得发明原词。"""
 
 _FACT_CONTRACT = """
@@ -146,10 +165,12 @@ _FACT_CONTRACT = """
 三种用途都核对同一主体、实际对象、行为与时间范围：问今天某行为不能改答一般关系；物品/食品/作品/引语的名字不能替换本体经历。
 用户自己的倾诉、当下动作请求、通用操作和仅引用加工的文字，不因同主题就变成她的过往查询。无关旁支不用作past_example。
 fact的每个断言必须有原文支持。未记载不等于没发生，做过一种活动不排除也做过另一种；没有可靠日期不推定最近/最后一次。
-每个keep项须给出fact、quote和purpose；quote为该候选原样连续片段，不能改写、拼接或借用。原句真实不保证推论成立。
+每个keep项须给出fact、quote和purpose；quote为该候选原样连续片段，不能改写、拼接或借用。
+生成回复时会直接使用quote。引用尽量能独立理解，保留主语、时间、转述、否定等限定；必要时连续引用相邻句。原句真实不保证推论成立。
 relation=direct表示确实适用于所选用途，不表示肯定用户前提；仅同主题用topic_only，不能支持用unsupported，keep只留direct。
 fact尽量60字内，quote尽量100字内，最多2项。不要输出解释或推理，只输出JSON：
-{"keep":[编号],"evidence":[{"index":编号,"fact":"有范围的允许事实","quote":"原文连续片段","relation":"direct","purpose":"answer或past_example或correction"}]}。
+{"keep":["C1"],"evidence":[{"index":"C1","fact":"有范围的允许事实","quote":"原文连续片段","relation":"direct","purpose":"answer或past_example或correction"}]}。
+keep和index都只填本批候选展示的编号字符串，例中的"C1"代表一项候选。
 无适用用途则{"keep":[],"evidence":[]}。
 """
 
@@ -162,12 +183,18 @@ _FACT_REVIEW_POLICY = """你只独立复核已有fact与用途，不挑话题、
 每种用途都核对实际对象、行为和时间；问今天某次行为不能改答一般关系；接触物品/作品不等于亲历本体。用户倾诉、动作请求或通用任务不能换成无关往事。
 你只能批准或删掉输入中的已有fact，不能新增、改写事实或把未知补成肯定/否定。
 每个输入编号必须且只出现一次，不得新增编号；拿不准的布尔值填false。
-只输出JSON：{"checks":[{"index":输入编号,"entailed":true,"answers":true}]}。
+只输出JSON：{"checks":[{"index":"C1","entailed":true,"answers":true}]}。index须原样使用待核对事实携带的编号字符串。
 """
 
 
-def _fact_evidence(parsed: dict, items: list, indices: list[int]) -> dict:
-    required = {i for i in indices if items[i - 1].source == "corpus"}
+def _offered_label(value, items):
+    if not isinstance(value, str) or value not in items:
+        raise ValueError("candidate label was not offered")
+    return value
+
+
+def _fact_evidence(parsed, items, labels):
+    required = {label for label in labels if items[label].source == "corpus"}
     if not required:
         return {}
     rows = parsed.get("evidence")
@@ -177,10 +204,7 @@ def _fact_evidence(parsed: dict, items: list, indices: list[int]) -> dict:
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("evidence must contain objects")
-        index = selected_indices({"keep": [row.get("index")]}, len(items))
-        if not index:
-            raise ValueError("invalid evidence index")
-        index = index[0]
+        index = _offered_label(row.get("index"), items)
         if index not in required:
             continue
         if index in evidence:
@@ -188,7 +212,7 @@ def _fact_evidence(parsed: dict, items: list, indices: list[int]) -> dict:
         fact, quote, relation = row.get("fact"), row.get("quote"), row.get("relation")
         if not isinstance(fact, str) or not fact.strip() or not isinstance(quote, str) or not quote.strip():
             raise ValueError("fact and source quote must be nonempty text")
-        if quote not in items[index - 1].text[:650]:
+        if quote not in items[index].text[:650]:
             raise ValueError("evidence quote is not in the offered source text")
         if relation not in ("direct", "topic_only", "unsupported"):
             raise ValueError("invalid evidence relation")
@@ -206,17 +230,14 @@ def _selection_from_data(parsed, items, context, *, require_evidence, attempts):
         raise ValueError("missing keep list")
     if "disputed" in parsed and not isinstance(parsed["disputed"], list):
         raise ValueError("disputed must be a list")
-    disputed_indices = [i for i in selected_indices(parsed, len(items), key="disputed")
-                        if items[i - 1].source == "event"]
-    if parsed.get("disputed") and not disputed_indices:
-        raise ValueError("no valid disputed event indices")
-    keep_indices = selected_indices(parsed, len(items))
-    if (parsed["keep"] or parsed.get("disputed")) and not (keep_indices or disputed_indices):
-        raise ValueError("no valid candidate indices")
+    disputed_indices = [_offered_label(label, items) for label in parsed.get("disputed", [])]
+    if any(items[label].source != "event" for label in disputed_indices):
+        raise ValueError("only event labels can be disputed")
+    keep_indices = [_offered_label(label, items) for label in parsed["keep"]]
     evidence = _fact_evidence(parsed, items, keep_indices) if require_evidence else {}
     selected, counts, accepted_evidence = set(), {}, {}
     for index in dict.fromkeys(disputed_indices + keep_indices):
-        item = items[index - 1]
+        item = items[index]
         if require_evidence and item.source == "corpus" and evidence[index]["relation"] != "direct":
             continue
         if counts.get(item.source, 0) >= _LIMITS.get(item.source, len(items)):
@@ -227,12 +248,12 @@ def _selection_from_data(parsed, items, context, *, require_evidence, attempts):
             counts[item.source] = counts.get(item.source, 0) + 1
             if index in evidence:
                 accepted_evidence[key] = evidence[index]
-    disputed = frozenset(("event", items[i - 1].item_id) for i in disputed_indices
-                         if ("event", items[i - 1].item_id) in selected)
+    disputed = frozenset(("event", items[i].item_id) for i in disputed_indices
+                         if ("event", items[i].item_id) in selected)
     mentions = parsed.get("mentions")
-    wiki_names = {key for source, key in selected if source == "wiki"}
-    mentions = {name: surface.strip() for name, surface in mentions.items()
-                if name in wiki_names and isinstance(surface, str) and len(surface.strip()) >= 2
+    mentions = {items[label].item_id: surface.strip() for label, surface in mentions.items()
+                if label in items and items[label].source == "wiki" and ("wiki", items[label].item_id) in selected
+                and isinstance(surface, str) and len(surface.strip()) >= 2
                 and surface.strip() in context.raw_text} if isinstance(mentions, dict) else {}
     return Selection(frozenset(selected), disputed, mentions, evidence=accepted_evidence, attempts=attempts)
 
@@ -246,10 +267,10 @@ def _indexed_evidence_rows(parsed, items):
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("evidence must contain objects")
-        indices = selected_indices({"keep": [row.get("index")]}, len(items))
-        if not indices or indices[0] in indexed:
+        label = _offered_label(row.get("index"), items)
+        if label in indexed:
             raise ValueError("unlocatable or duplicate evidence")
-        indexed[indices[0]] = row
+        indexed[label] = row
     return indexed
 
 
@@ -260,8 +281,8 @@ def _partial_corpus_evidence(parsed, items, context):
     except (ValueError, TypeError, KeyError):
         return {}
     retained = {}
-    for index in selected_indices(parsed, len(items)):
-        if items[index - 1].source != "corpus" or index not in rows:
+    for index in parsed["keep"]:
+        if items[index].source != "corpus" or index not in rows:
             continue
         try:
             decision = _selection_from_data({"keep": [index], "evidence": [rows[index]]},
@@ -286,7 +307,7 @@ def _merge_retained_evidence(decision, retained):
 
 async def _verify_corpus_facts(client, context, items, decision, *, model, attempts):
     rows, keys = [], {}
-    for index, item in enumerate(items, 1):
+    for index, item in items.items():
         key = (item.source, item.item_id)
         if item.source != "corpus" or key not in decision.selected or key in keys.values():
             continue
@@ -311,12 +332,12 @@ async def _verify_corpus_facts(client, context, items, decision, *, model, attem
     for check in checks:
         if not isinstance(check, dict):
             raise ValueError("fact checks must be objects")
-        indices = selected_indices({"keep": [check.get("index")]}, len(items))
-        if not indices or indices[0] not in keys or keys[indices[0]] in verification:
+        index = _offered_label(check.get("index"), keys)
+        if keys[index] in verification:
             raise ValueError("missing, duplicated or unoffered fact review index")
         if type(check.get("entailed")) is not bool or type(check.get("answers")) is not bool:
             raise ValueError("fact review decisions must be booleans")
-        verification[keys[indices[0]]] = {"entailed": check["entailed"], "answers": check["answers"]}
+        verification[keys[index]] = {"entailed": check["entailed"], "answers": check["answers"]}
     if verification.keys() != set(keys.values()):
         raise ValueError("fact review omitted selected items")
     kept = frozenset(key for key in decision.selected if key not in verification
@@ -329,15 +350,20 @@ async def _verify_corpus_facts(client, context, items, decision, *, model, attem
 async def select_materials(client, context: RetrievalContext, candidates, *, model=None,
                            policy: str | None = None, require_evidence: bool = False) -> Selection:
     """共用语境裁决；corpus可要求直接事实证据，结构无效仅补救一次。"""
-    items = [c for c in candidates if c.source in _SOURCES and c.text and c.item_id
-             and (context.needs is None or c.source == "behavior" or c.source in context.needs)]
+    # 先过滤、按内部键去重，再给本批分配唯一的显示编号。整个补救与复核过程复用这张表。
+    unique = {}
+    for item in candidates:
+        if item.source in _SOURCES and item.text and item.item_id and (
+                context.needs is None or item.source == "behavior" or item.source in context.needs):
+            unique.setdefault((item.source, item.item_id), item)
+    items = {f"C{i}": item for i, item in enumerate(unique.values(), 1)}
     if not items:
         return Selection()
     if client is None:
         return Selection(available=False)
     payload = {"本轮语境": json.loads(context.note()), "候选材料": [
-        {"编号": i, "来源": c.source, "id": c.item_id, "内容": c.text[:650],
-         "属性": c.metadata} for i, c in enumerate(items, 1)]}
+        {"编号": label, "来源": c.source, "内容": c.text[:650],
+         "属性": c.metadata} for label, c in items.items()]}
     criteria = _POLICY if policy is None else policy
     contract = _FACT_CONTRACT if require_evidence else _OUTPUT_CONTRACT
     messages = [{"role": "system", "content": criteria + "\n" + contract},

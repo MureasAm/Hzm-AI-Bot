@@ -9,10 +9,14 @@ def test_skip_short_chatter_and_emoji():
 
 
 def test_keep_name_preference_event_fact():
-    for t in ("我叫小温", "每天晚安都要有仪式感", "不学了，吃饭去",
+    for t in ("我叫纸鸢", "每天晚安都要有仪式感", "不学了，吃饭去",
               "我25岁", "我和室友吵架了", "我失业了", "在健身房看花礼哈雷直播"):
         assert worth_extracting(t), t
 
 
 def test_long_message_always_kept():
     assert worth_extracting("今天发生了一件很复杂的事，我自己也说不清楚，反正就是很烦")
+
+
+def test_preference_between_faces_is_still_worth_extracting():
+    assert worth_extracting("[表情：可怜]\n我不喜欢土豆\n[表情：偷笑]")

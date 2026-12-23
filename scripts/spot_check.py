@@ -84,17 +84,23 @@ def score(turn: dict) -> tuple:
     r = (turn.get("reply") or "").strip()
     sig, s = [], 0
     if "（" in r or "(" in r:
-        sig.append("带括号"); s += 3
+        sig.append("带括号")
+        s += 3
     if len(r) > 60:
-        sig.append(f"回复长({len(r)}字)"); s += 2
+        sig.append(f"回复长({len(r)}字)")
+        s += 2
     if len(r) < 6:
-        sig.append("回复极短"); s += 1
+        sig.append("回复极短")
+        s += 1
     if LOOKBACK.search(r):
-        sig.append("主动提起经历"); s += 4      # 幻觉最高发
+        sig.append("主动提起经历")
+        s += 4      # 幻觉最高发
     if ABOUT_HER.search(u):
-        sig.append("问的是她"); s += 2
+        sig.append("问的是她")
+        s += 2
     if u.count("\n") >= 1:
-        sig.append("连发多条"); s += 1
+        sig.append("连发多条")
+        s += 1
     return s, sig
 
 
@@ -108,10 +114,17 @@ def main():
     ap.add_argument("--recent", type=int, default=0, help="只看最近 N 轮")
     args = ap.parse_args()
 
-    if not LOG.exists():
-        print(f"❌ 没有聊天记录 {LOG}")
+    rows = []
+    for line in _common.chatlog_lines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("user"), str) and isinstance(row.get("reply"), str):
+            rows.append(row)
+    if not rows:
+        print("没有可用的聊天记录")
         return
-    rows = [json.loads(l) for l in _common.chatlog_lines()]
     turns = [t for t in rows if (t.get("user") or "").strip()
              and (args.all or str(t.get("session", "")).isdigit())]
     if args.recent:
@@ -123,7 +136,8 @@ def main():
     for t in turns:
         s, sig = score(t)
         if dup[(t["session"], (t.get("user") or "").strip()[:12])] >= 3:
-            s += 2; sig.append("同话题反复问")
+            s += 2
+            sig.append("同话题反复问")
         scored.append((s, sig, t))
     scored.sort(key=lambda x: -x[0])
     top = [x for x in scored if x[0] > 0][: args.n]

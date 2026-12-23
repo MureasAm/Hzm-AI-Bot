@@ -70,6 +70,10 @@ def test_history_flag_defaults_on_and_can_roll_back(monkeypatch):
     ("现在几点了", "墨尔本现在凌晨2点34分"),
 ])
 async def test_clock_question_uses_live_time_after_native_history(monkeypatch, question, old_reply):
+    from unittest.mock import AsyncMock
+    quotes = AsyncMock(return_value=question)
+    monkeypatch.setattr(self_speech, "enabled", lambda: True)
+    monkeypatch.setattr(self_speech, "annotate_quotes", quotes)
     monkeypatch.setenv("INJECTION_V3", "1")
     monkeypatch.setenv("HISTORY_AS_ASSISTANT", "1")
     monkeypatch.setattr(core, "_get_clients", lambda: (None, None))
@@ -102,16 +106,17 @@ async def test_clock_question_uses_live_time_after_native_history(monkeypatch, q
         return "墨尔本现在凌晨2点34分"
 
     monkeypatch.setattr(core, "generate_reply", fake_reply)
-    timed_transcript = f"[北京时间 11月25日 23:33] {question}"
+    timed_transcript = f"[北京时间 2026年11月25日 23:33] {question}"
     reply = await core.handle_chat(
         "u1", question, user_transcript=question, timed_user_transcript=timed_transcript,
     )
 
     messages = requests[0]
+    quotes.assert_not_awaited()  # 逐条原文已经决定了最终 user 消息
     assistant_index = messages.index({"role": "assistant", "content": old_reply})
     assert messages[-1] == {"role": "user", "content": timed_transcript}
-    assert any(m["role"] == "system" and "北京时间 11月25日 周三 23:34" in m["content"]
-               and "墨尔本当地时间 11月26日 周四 02:34" in m["content"]
+    assert any(m["role"] == "system" and "北京时间 2026年11月25日 周三 23:34" in m["content"]
+               and "墨尔本当地时间 2026年11月26日 周四 02:34" in m["content"]
                and "报到分钟" in m["content"]
                for m in messages[assistant_index + 1:-1])
     assert len(requests) == 1

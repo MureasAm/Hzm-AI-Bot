@@ -54,8 +54,8 @@ class TestQuoteNeverSilentlyDropped:
         msg = Message([MessageSegment("forward", {"id": "abc123"})])
         out = _extract_quote_text(_event(
             SimpleNamespace(message=msg, raw_message="[CQ:forward,id=abc123]",
-                            sender=SimpleNamespace(user_id="30000", nickname="豆子"))))
-        assert "转发聊天记录" in out and "豆子" in out
+                            sender=SimpleNamespace(user_id="30000", nickname="测试群友乙"))))
+        assert "转发聊天记录" in out and "测试群友乙" in out
 
     def test_voice_quote_is_labelled(self):
         msg = Message([MessageSegment("record", {"file": "x.amr"})])

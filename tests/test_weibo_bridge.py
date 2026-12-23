@@ -1,6 +1,6 @@
 """weibo_bridge.py 单元测试。
 
-纯函数（cookie 解析 / 配图提取 / mid→bid）+ **推送侧逻辑**（镜像 test_bili_bridge.py）。
+纯函数（cookie 解析 / 配图提取 / 正文链接）+ **推送侧逻辑**（镜像 test_bili_bridge.py）。
 
 之前这里只有 3 个纯函数、37 行——推送到好友、去重、基线、白名单这些全没覆盖，
 而 bili 那边有 347 行把这些钉死了。两个模块结构几乎一样（还共用 _bridge_common），
@@ -60,14 +60,6 @@ class TestExtractImages:
         assert wb._extract_post_images(item) == [
             "https://wx1.sinaimg.cn/large/pid1.jpg",
             "https://wx1.sinaimg.cn/large/pid2.jpg"]
-
-
-class TestMidToBid:
-    def test_known_value_stable(self):
-        # 微博 mid→bid 是 base36，给个确定值验证不抛且稳定
-        assert wb._mid_to_bid("1617118739000") == wb._mid_to_bid("1617118739000")
-        assert wb._mid_to_bid("0") == "0"
-        assert wb._mid_to_bid("abc") == ""  # 非数字
 
 
 class TestExtractPostText:
@@ -558,11 +550,12 @@ class TestRepostSkipped:
         assert bot.sent == []                            # 一条都不发
         assert m.state["last_post_id"] == "new"          # 水位线要前进
 
-    def test_is_repost_from_retweeted_status(self, monkeypatch):
+    @pytest.mark.parametrize("bid", ["abc", None])
+    def test_is_repost_from_retweeted_status(self, monkeypatch, bid):
         """接口里 `retweeted_status` 就是被转的那条 → 判为转发。"""
         import asyncio
         m = _make_monitor(uid="1", state={}, _primed=True)
-        item = {"id": "9", "mblogid": "abc", "raw_text": "转发微博",
+        item = {"id": "9", "mblogid": bid, "raw_text": "转发微博",
                 "retweeted_status": {"id": "1", "text": "别人的原博"}}
 
         class _Resp:
@@ -581,3 +574,4 @@ class TestRepostSkipped:
         post = asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
             m._fetch_post_once())
         assert post["is_repost"] is True
+        assert post["url"] == ("https://weibo.com/1/abc" if bid else "https://m.weibo.cn/detail/9")

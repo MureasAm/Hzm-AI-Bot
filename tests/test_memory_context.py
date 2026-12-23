@@ -12,7 +12,7 @@ async def test_memory_hint_reaches_real_shared_selector_and_preserves_purpose():
     prompts = []
     async def create(**kwargs):
         prompts.append(kwargs['messages'])
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"keep":["1"]}'))], usage=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"keep":["C1"]}'))], usage=None)
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     selected = await _module().filter_memory_hints(client, RetrievalContext('晚安'), {'ritual_hint': '睡前的固定约定'})
     assert selected == {'ritual_hint': '睡前的固定约定'}

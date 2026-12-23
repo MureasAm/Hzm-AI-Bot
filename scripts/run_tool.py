@@ -10,7 +10,7 @@
 实际 26 个子命令，分六组：流水线(persona-pipeline)
 / 蒸馏(transcribe/clean-transcript/convert-to-chat/analyze-pace)
 / 生成(generate-statements/generate-vectors/generate-persona)
-/ 向量(precompute core-stories)
+/ 向量(precompute core-stories / preferences)
 / 评测(regression/persona-eval/retrieval-eval/problems)
 / 工具(bili-check/bili-login/vision-test/mine-theme/extract-persona/memory-audit/memory-replay
        /memory-rebuild/memory-migrate-moments/memory-dedupe/llm-cost/proactive-ab/model-ab)。
@@ -267,14 +267,15 @@ def _run_generate_persona(args):
 # 类型 → (模块名, 默认输入, 默认输出)
 _PRECOMPUTE_TARGETS = {
     "core-stories":  ("precompute_core_stories", _common.CORE_STORIES_FILE, _common.CORE_STORY_VECTOR_FILE),
+    "preferences": ("precompute_preferences", _common.PREFERENCES_FILE, _common.PREFERENCE_VECTOR_FILE),
 }
 
 
 def _add_precompute(sub):
-    p = sub.add_parser("precompute", help="预计算运行时向量缓存（声音样本 / 核心记忆）")
+    p = sub.add_parser("precompute", help="预计算核心记忆或偏好卡向量")
     p.add_argument("target", nargs="?", choices=list(_PRECOMPUTE_TARGETS.keys()),
                    help="要预计算的类型")
-    p.add_argument("--all", action="store_true", help="预计算 core-stories")
+    p.add_argument("--all", action="store_true", help="按各自的默认文件预计算所有类型")
     p.add_argument("-i", "--input", default=None,
                    help="源 JSON（缺省 persona/ 下默认文件）")
     p.add_argument("-o", "--output", default=None,
@@ -289,6 +290,8 @@ def _run_precompute(args):
     if not targets:
         print("❌ 请指定 target 或 --all，例如：run_tool precompute --all")
         return
+    if args.all and (args.input or args.output):
+        raise SystemExit("指定输入或输出路径时，请选择单个 precompute 类型。")
     saved = []
     for key in targets:
         mod_name, default_in, default_out = _PRECOMPUTE_TARGETS[key]
@@ -769,7 +772,7 @@ def _run_memory_hygiene(args):
 def _add_history_channel_ab(sub):
     p = sub.add_parser("history-channel-ab",
                        help="历史注入 A/B：assistant 原句 vs 转述 system vs 混合")
-    p.add_argument("--users", required=True)
+    p.add_argument("--users", default="900000001,900000002")
     p.add_argument("--turns", type=int, default=10)
     p.add_argument("--samples", type=int, default=1)
     p.add_argument("--arms", default="ABC", help="要跑哪几组，如 ABC / AB / B")

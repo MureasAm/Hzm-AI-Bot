@@ -39,6 +39,7 @@ async def test_l3_decision_and_fallback_share_context(monkeypatch, ok, intent, e
     result = await core.gather_retrieval(context.raw_text, context.query, context.history, None, None, context=context)
     assert seen['l3'] is context and seen['materials'] is context
     assert seen['embedded'] == context.query
+    assert result['query_embedding'] == (context.query, [1.0])
     assert seen['fallback_allowed'] is (not ok)
     assert bool(seen['fallback_candidate']) is (not ok)
     assert len(result['fused_items']) == expected_count
@@ -194,3 +195,56 @@ async def test_retrieval_exception_clears_material_permission_for_events_and_pri
     assert await memory_context.filter_memory_hints(client, result['context'],
                                                     {'habit_hint': '【习惯提示】用户养猫'}) == {}
     assert client.calls == 0
+
+
+async def test_independent_enrichments_overlap_before_generation(monkeypatch, capsys):
+    import asyncio
+    from unittest.mock import AsyncMock
+    entered = set()
+    release = asyncio.Event()
+    first = asyncio.Event()
+    monkeypatch.setattr(core, "aux_clients_or", lambda fallback: (None, None))
+    monkeypatch.setattr(core, "injection_v3_enabled", lambda: False)
+    monkeypatch.setattr(core.memory_v2, "injection_enabled", lambda: False)
+    monkeypatch.setattr(core, "history_as_assistant_enabled", lambda: True)
+    monkeypatch.setattr(core.self_speech, "enabled", lambda: True)
+    monkeypatch.setattr(core, "wiki_lookup_enabled", lambda: True)
+    monkeypatch.setattr(core, "probe_session", AsyncMock(return_value=("随便聊聊", {})))
+    monkeypatch.setattr(core, "spawn", lambda coro: coro.close())
+
+    async def retrieve(*args, **kwargs):
+        await first.wait()
+        return dict(fused_items=[], preference_items=[], core_stories=[], wiki_entities=["a"])
+
+    async def quotes(text, client):
+        first.set()
+        return text
+
+    def rendezvous(name, value):
+        async def work(*args, **kwargs):
+            entered.add(name)
+            if len(entered) == 4:
+                release.set()
+            await release.wait()
+            return value
+        return work
+
+    monkeypatch.setattr(core.self_speech, "annotate_quotes", quotes)
+    monkeypatch.setattr(core, "gather_retrieval", retrieve)
+    monkeypatch.setattr(core.wiki_lookup, "wiki_context_for", rendezvous("wiki", "背景甲"))
+    monkeypatch.setattr(core.event_memory, "retrieve", rendezvous("events", []))
+    monkeypatch.setattr(core.context_probe, "warm_weather", rendezvous("weather", None))
+    monkeypatch.setattr(core, "filter_memory_hints", rendezvous("hints", {"habit_hint": "习惯乙"}))
+    collected = {}
+
+    def build(*args, **kwargs):
+        collected.update(kwargs)
+        return [{"role": "user", "content": "随便聊聊"}]
+
+    monkeypatch.setattr(core, "build_message_list", build)
+    monkeypatch.setattr(core, "generate_reply", AsyncMock(return_value="嗯我在听"))
+    await asyncio.wait_for(core.handle_chat("parallel", "随便聊聊"), 2)
+    assert entered == {"wiki", "events", "weather", "hints"}
+    assert collected["wiki_context"] == "背景甲"
+    assert collected["habit_hint"] == "习惯乙"
+    assert "辅助请求累计" in capsys.readouterr().out

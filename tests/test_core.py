@@ -235,15 +235,15 @@ class TestNameOpener:
     """名字开头判据：只认"这条回复是不是拿用户的名字起手"，别的口癖一概不碰。"""
 
     def test_detects_name_at_start(self):
-        assert reply_style.starts_with_name("星屿哥，你说啥", "星屿哥")
-        assert reply_style.starts_with_name("（心虚）星屿哥……", "星屿哥")
+        assert reply_style.starts_with_name("风筝哥，你说啥", "风筝哥")
+        assert reply_style.starts_with_name("（心虚）风筝哥……", "风筝哥")
 
     def test_name_not_at_start_is_fine(self):
-        assert reply_style.starts_with_name("你说啥呢星屿哥", "星屿哥") is False
-        assert reply_style.starts_with_name("行行行", "星屿哥") is False
+        assert reply_style.starts_with_name("你说啥呢风筝哥", "风筝哥") is False
+        assert reply_style.starts_with_name("行行行", "风筝哥") is False
 
     def test_empty_name_never_fires(self):
-        assert reply_style.starts_with_name("星屿哥，你说啥", "") is False
+        assert reply_style.starts_with_name("风筝哥，你说啥", "") is False
 
     def test_strip_wrappers_gets_bare_name(self):
         """用虚构昵称验证外壳剥离、引号处理、排除项与裸名字。"""
@@ -1192,6 +1192,14 @@ class TestGroupMetaSilenceNotSent:
         assert out == "没点灰泽满，灰泽满才不管。"
         assert recorded == [("大疲", "没点灰泽满，灰泽满才不管。")]
 
+    async def test_group_reply_keeps_reference_outside_recorded_text(self, monkeypatch):
+        out, recorded = await self._run(
+            monkeypatch, "<reply:1>[1]先说这一句。<reply:6>[2] 灰泽满：这条也看到了。", addressed=True,
+        )
+        assert out == "先说这一句。这条也看到了。"
+        assert out.actions["group_reply_index"] == 1
+        assert recorded == [("大疲", "先说这一句。这条也看到了。")]
+
 
 class TestGroupHistoryLabels:
     """群聊短期记忆带说话人标签：`群聊：甲：…` / `灰泽满（回甲）：…`（2026-10-23）。"""
@@ -1404,9 +1412,10 @@ class TestSceneBlock:
 
 def test_group_history_neutralizes_reply_target():
     """注入历史时保留“回某位群友”的关系，但不把具体名字喂回去（避免名字起手回喂）。"""
-    lines = ["[3分钟前] 灰泽满（回甲）：在呢", "甲：你好", "[1分钟前] 灰泽满（回乙）：嗯"]
+    lines = ["[3分钟前] 灰泽满（回甲）：<reply:1>在呢。<reply：2>[2] 灰泽满：听到了",
+             "甲：你刚才说了 <reply:1>", "[1分钟前] 灰泽满（回乙）：嗯"]
     assert core._neutralize_group_history(lines) == [
-        "[3分钟前] 灰泽满（回群友）：在呢", "甲：你好", "[1分钟前] 灰泽满（回群友）：嗯"]
+        "[3分钟前] 灰泽满（回群友）：在呢。听到了", "甲：你刚才说了 <reply:1>", "[1分钟前] 灰泽满（回群友）：嗯"]
 
 
 class TestAssociationInjection:

@@ -108,8 +108,8 @@ class _ReturnedUnderstanding:
 async def test_snapshot_uses_returned_context_and_original_material_not_usage_notes(monkeypatch, understanding):
     calls = []
     item = RetrievalItem("corpus", "209", 1,
-                         text="用途提示：她现在天天熬夜。原文：她以前熬夜直播。",
-                         extra={"source_text": "她以前熬夜直播。"})
+                         text="【当时自述，相对时间从那时算】她以前熬夜直播。",
+                         extra={"evidence_text": "她以前熬夜直播。", "source_text": "她以前熬夜直播。与问题无关的旁支。"})
 
     async def gather(*args, **kwargs):
         calls.append(kwargs["context"])
@@ -135,6 +135,8 @@ async def test_snapshot_uses_returned_context_and_original_material_not_usage_no
     if isinstance(understanding, TurnUnderstanding):
         assert got["understanding"] == understanding.to_dict()
     assert got["facts"] == [{"id": "corpus:209", "source": "corpus", "text": "她以前熬夜直播。"}]
+    assert not evaluation.check_case({"id": "unused-original", "query": "q", "expect": {
+        "corpus": {"contains": ["与问题无关的旁支"]}}}, got)["passed"]
     assert [(use["source"], use["item_id"], use["purpose"]) for use in got["material_uses"]] == [
         ("corpus", "209", "past_example")]
     assert evaluation.check_case({"id": "annotation-is-not-fact", "query": "q", "expect": {
@@ -224,7 +226,7 @@ def test_global_context_controls_check_materials_and_understanding(case_id, focu
     ("b10_lengchang", "你今天在群里的话一说完，大家都不吱声了，冷场大王。"),
     ("co9_male_student", "你直播提过以前喜欢的那个男学霸吗？"),
 ])
-def test_revised_annotations_keep_the_public_questions(case_id, query):
+def test_revised_annotations_keep_the_original_questions(case_id, query):
     case = next(case for case in evaluation.load_cases() if case["id"] == case_id)
     assert case["query"] == query
 

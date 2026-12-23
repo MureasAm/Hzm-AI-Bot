@@ -1,5 +1,6 @@
-"""只处理 RSSHub JSON Feed 到现有监听字段的转换，不另存推送状态。"""
+"""RSSHub JSON Feed 解析与来源日志，不另存推送状态。"""
 import re
+import time
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -8,6 +9,43 @@ import httpx
 from .config import get_flag
 
 _B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+class FeedStatus:
+    """每个监听器独立记录来源变化，成功以解析出有效条目为准。"""
+
+    def __init__(self, platform: str):
+        self.platform = platform
+        self.connected = False
+        self.ever_connected = False
+        self.next_fallback_log = 0.0
+
+    def success(self, post: dict) -> None:
+        if not self.connected:
+            event = "已恢复" if self.ever_connected else "接入成功"
+            print(f"✅ [{self.platform}] RSSHub {event}，最新动态 ID={post['id']}")
+            self.connected = self.ever_connected = True
+            self.next_fallback_log = 0.0
+
+    def failure(self, exc: Exception) -> str:
+        self.connected = False
+        if not isinstance(exc, httpx.HTTPStatusError):
+            return type(exc).__name__
+        # 只输出已知错误类别，避免把实例地址、密钥或整页 HTML 写入日志。
+        reason = f"HTTP {exc.response.status_code}"
+        body = exc.response.text
+        if "CaptchaError" in body or "源站风控" in body or "code = -352" in body:
+            return reason + "，源站风控"
+        if "this route is empty" in body:
+            return reason + "，订阅为空"
+        return reason
+
+    def fallback(self, reason: str, post: dict) -> None:
+        now = time.monotonic()
+        if now >= self.next_fallback_log:
+            print(f"⚠️ [{self.platform}] RSSHub 不可用（{reason}），"
+                  f"原接口获取成功，最新动态 ID={post['id']}")
+            self.next_fallback_log = now + 900
 
 
 def _weibo_mid(bid: str) -> str:

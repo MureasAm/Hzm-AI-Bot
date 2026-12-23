@@ -11,6 +11,7 @@ from src.plugins.chatbot import addressing
     ("以后叫我学长就行，外号可以叫机长", "学长、机长"),
     ("姐姐，早\n我叫小明", "小明"),
     ("你能叫我小鱼吗？", "小鱼"),
+    ("那你还愿不愿意喊我小鱼哥哥", "小鱼哥哥"),
 ])
 def test_name_is_bound_to_the_user_in_the_original_clause(text, name):
     assert addressing.user_address_matches(text, name)
@@ -30,6 +31,10 @@ def test_name_is_bound_to_the_user_in_the_original_clause(text, name):
     ("如果你叫我姐姐的话，气氛会很奇怪", "姐姐"),
     ("以后别叫我小鱼", "小鱼"),
     ("你从前叫我姐姐吗？", "姐姐"),
+    ("你以前不是叫我小鱼哥哥吗", "小鱼哥哥"),
+    ("他问：『你还愿不愿意喊我小鱼哥哥』", "小鱼哥哥"),
+    ("你还愿不愿意喊她小鱼哥哥", "小鱼哥哥"),
+    ("你还愿不愿意喊我小鱼哥哥", "小鱼"),
 ])
 def test_crossed_quoted_and_hypothetical_names_have_no_binding(text, name):
     assert not addressing.user_address_matches(text, name)

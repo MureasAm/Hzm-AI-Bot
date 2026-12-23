@@ -27,7 +27,6 @@ import re
 import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 from .constants import PROJECT_ROOT
 
@@ -208,7 +207,19 @@ class DailyStore:
             self._save(user_id, data)
         return added
 
-    def context(self, user_id: str, *, now: datetime | None = None) -> str:
+    def retract(self, user_id: str, topics: set[str], observed: datetime) -> None:
+        from .memory_grounding import unique_denials
+        with self._lock:
+            data = self._load(user_id)
+            eligible = [e for e in self._prune(data["entries"], observed)
+                        if e["t"] <= observed.isoformat()]
+            denied = unique_denials(eligible, "text", topics)
+            if denied:
+                data["entries"] = [e for e in data["entries"] if e not in denied]
+                self._save(user_id, data)
+
+    def context(self, user_id: str, *, now: datetime | None = None,
+                query: str | None = None, recent_bot_text: str = "") -> str:
         """渲染"他今天的日常"。**条目太少就不注**（一条孤零零的日常没资格占位置）。"""
         now = now or datetime.now()
         if not user_id:
@@ -221,6 +232,11 @@ class DailyStore:
                 self._save(user_id, data)
         if len(entries) < MIN_ENTRIES_TO_INJECT:
             return ""
+        if query is not None:
+            from . import memory_grounding, memory_lifecycle as lifecycle
+            recent = lifecycle.topics(recent_bot_text)
+            entries = [e for e in entries if not memory_grounding.challenged(query, e["text"])
+                       and lifecycle.related({"value": e["text"], "created_at": e["t"]}, query, query, recent, now)]
         lines = [render_entry(e, now) for e in entries[-MAX_ENTRIES_PER_DAY:]]
         body = "；".join(x for x in lines if x)
         return body[:MAX_CONTEXT_CHARS]
@@ -253,14 +269,19 @@ def enabled() -> bool:
 _DEFAULT_STORE = DailyStore()
 
 
+def retract(user_id: str, topics: set[str], observed: datetime) -> None:
+    _DEFAULT_STORE.retract(user_id, topics, observed)
+
+
 def add_events(user_id: str, texts: list[str], *, now: datetime | None = None) -> int:
     """给某个用户记一批当天的事件（写路径；不合格的由入库闸门丢掉）。"""
     return _DEFAULT_STORE.add(user_id, texts, now=now)
 
 
-def context(user_id: str, *, now: datetime | None = None) -> str:
+def context(user_id: str, *, now: datetime | None = None,
+            query: str | None = None, recent_bot_text: str = "") -> str:
     """渲染"他今天的日常"，顺便惰性清理过期条目（读路径）。"""
-    return _DEFAULT_STORE.context(user_id, now=now)
+    return _DEFAULT_STORE.context(user_id, now=now, query=query, recent_bot_text=recent_bot_text)
 
 
 def recall_items(user_id: str, *, now: datetime | None = None) -> list[dict]:

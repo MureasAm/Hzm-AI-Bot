@@ -186,3 +186,17 @@ async def test_native_network_errors_keep_existing_chain_exception_types(make_na
 
     with pytest.raises(error_type):
         await make_native(handle).chat.completions.create(**REQUEST)
+
+
+async def test_google_search_is_opt_in_and_keeps_grounding_metadata(make_native):
+    metadata = {"webSearchQueries": ["Python release"], "groundingChunks": [{"web": {"title": "Python"}}]}
+
+    def handle(request):
+        assert json.loads(request.content)["tools"] == [{"googleSearch": {}}]
+        grounded = candidate({"text": "Released."})
+        grounded["groundingMetadata"] = metadata
+        return httpx.Response(200, json={"candidates": [grounded]})
+
+    response = await make_native(handle).create(**REQUEST, google_search=True)
+    assert extract_chat_content(response) == "Released."
+    assert response.grounding_metadata == metadata

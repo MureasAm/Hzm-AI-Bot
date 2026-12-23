@@ -60,7 +60,7 @@ async def test_song_intent_preserves_ingress_order_when_same_second_quote_is_slo
     await win.task
     await cw._flush(win)
 
-    assert captured == {"text": "算了\n给我唱两句", "authored_text": "给我唱两句\n算了"}
+    assert captured == {"text": "给我唱两句\n算了", "authored_text": "给我唱两句\n算了"}
 
 
 @pytest.mark.parametrize(("mode", "as_file", "reply_text", "label"), [
@@ -179,9 +179,11 @@ async def test_song_failure_or_newer_message_never_leaves_success_receipt(monkey
 
 
 @pytest.mark.parametrize(("draft", "cleaned", "found"), [
-    ("测试文本甲。[唱歌片段]", "测试文本甲。", True),
-    ("[唱歌文件]测试文本乙。", "测试文本乙。", True),
+    ("哼，这次听好了啊。[唱歌片段]", "哼，这次听好了啊。", True),
+    ("[唱歌文件]好了，这回总该能听了吧。", "好了，这回总该能听了吧。", True),
     ("[唱歌完整版]", "", True),
+    ("好好好，一首《小幸运》，就当赔罪了，[语音条] 唱《小幸运》片段",
+     "好好好，一首《小幸运》，就当赔罪了，唱《小幸运》片段", True),
     ("给你。［歌曲文件］", "给你。", True),
     ("【唱歌片段】给你。[[唱歌完整版]]", "给你。", True),
     ("你看到的「[唱歌片段]」是文字。", "你看到的「[唱歌片段]」是文字。", False),

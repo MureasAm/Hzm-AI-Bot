@@ -151,25 +151,67 @@ async def test_generate_reply_accepts_plain_list_content(monkeypatch, body, firs
     assert fake.chat.completions.calls == (2 if first_leaks else 1)
 
 
+# 2026-12-15 群聊事故的匿名化结构，保留发言者昵称紧贴“用户”的写法。
 GROUP_DRAFT = (
-    "用户小甲提到一部电影。这是群聊，没人直接问。可以接一句。"
-    "根据回复规则，没看过不能假装看过。最终回复：「只听过名字。」"
+    "用户小甲提到一部电影。小乙发“夜如此静”。这是群聊，没人直接问。可以接一句。"
+    "按事实纪律，没看过不能假装看过。角色设定要保持谦逊。"
+    "可以简短回一句，比如“听过名字”。回：“没看过。” 大概这样。回复：“还没敢看。”"
 )
 
 
 def test_prose_draft_signals_do_not_depend_on_title_or_speaker():
-    for text in (GROUP_DRAFT, "按照角色设定，我可以简单回一句，今天真冷。",
-                 "用户小甲发了张图。我来回一句。最终回复：「这个好看。」"):
-        assert planning_leak_reason(text) == "正文式草稿"
+    for body in (GROUP_DRAFT, "按照角色设定，我可以简单回一句，今天真冷。",
+                 "用户 abc_123 发了张图。我来回一句。最终回复：「这个好看。」",
+                 "这是群聊，没人问我。根据回复规则，不能杜撰。"):
+        assert planning_leak_reason(body) == "正文式草稿"
 
 
 def test_group_chat_and_ordinary_reply_advice_are_allowed():
-    for text in ("这是群聊，大家都能看见。", "用户小甲提到的电影我也没看过。",
-                 "可以简短回一句。回复：“收到。”", "我是按角色设定画的，你看像不像？"):
-        assert not planning_leak_reason(text)
+    for body in ("这是群聊，大家都能看见。", "用户小甲提到的那部电影我也没看过。",
+                 "可以简短回一句。回复：“收到。”", "这部电影的角色设定要保持一致才好看。",
+                 "我是按角色设定画的，你看像不像？", "夜这么静，适合聊这种片子。"):
+        assert not planning_leak_reason(body)
 
 
 async def test_group_prose_draft_rewritten_before_splitting(monkeypatch):
     core, fake = _patch_core(monkeypatch, [GROUP_DRAFT, CLEAN])
     assert await core.generate_reply([{"role": "user", "content": "甲：聊电影吧"}]) == CLEAN
     assert fake.chat.completions.calls == 2
+
+
+# 虚构草稿：整段分析后以裸“回复：”收尾，没有引号。
+# 保留结构与信号词，内容用合成占位。
+_DRAFT_BARE_OUTPUT = (
+    "用户又丢来“X”两个字，继续调侃幽默感。前面她说了“灰泽满看懂了笑点在X身上”，"
+    "用户发了个表情包，然后现在只发“X”。“X”可能是谐音梗？或者只是随手发词？"
+    "最好的方式：坦白装傻，说没听懂，符合她的性格。"
+    "可以简短接一句：X？灰泽满没懂这个。或者自嘲认输。"
+    "回复：X？灰泽满没接住，这局算你赢。"
+)
+
+
+def test_prose_draft_with_bare_reply_colon_is_flagged():
+    assert planning_leak_reason(_DRAFT_BARE_OUTPUT) == "正文式草稿"
+
+
+def test_bare_reply_colon_without_draft_signals_is_allowed():
+    for body in ("可以简短回一句。回复：收到。",
+                 "前面她说了要来的，我在楼下等她。",
+                 "用户又丢来一条消息，灰泽满等下回。"):
+        assert planning_leak_reason(body) == "", body
+
+
+# 虚构草稿：分析后先给“回复：”草稿，再在正文里自我批改。
+# 保留结构与信号词，内容用合成占位。
+_DRAFT_SELF_REVIEW = (
+    "用户连续两轮在要求被记住的安心确认，前面我都没有答应。现在问“你会忘掉我吗”。"
+    "需要给一个安心的答复，但灰泽满的性格是别人对她好时会退半步、不煽情。"
+    "可以简短认真地说不会忘，然后收掉。不要长篇表白。回复要短，一句到两句。"
+    "回复：不会啊，这些灰泽满都记着的。别老想这个。"
+    "—— 有点太软？可以更自然：不会的，哪能那么容易忘。不要每句都太温情。"
+    "我觉得： “不会啊，哪那么容易忘。” 字数合适。我选：不会啊，哪那么容易忘。"
+)
+
+
+def test_prose_draft_with_self_revision_is_flagged():
+    assert planning_leak_reason(_DRAFT_SELF_REVIEW) == "正文式草稿"

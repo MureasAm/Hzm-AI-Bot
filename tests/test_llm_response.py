@@ -752,3 +752,402 @@ class TestProxyRefresh:
         assert config._vision_client_cache is None
         # 同一个代理指纹不重复重建
         assert config._invalidate_clients_if_proxy_changed() is False
+
+
+def test_aux_pool_shuffles_each_request_and_excludes_legacy_endpoints(monkeypatch):
+    calls = []
+    settings = SimpleNamespace(aux_model_pool="a, b,a", aux_api_key="fake",
+                               aux_api_base="https://example.invalid", zhipu_api_key="fake",
+                               aux_fallback1_model="paid")
+
+    async def create(model):
+        calls.append(model)
+        if model == "b":
+            raise asyncio.TimeoutError()
+        return _Resp([_Choice("ok")])
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(config, "_aux_clients_cache", None)
+    monkeypatch.setattr(config, "get_driver", lambda: SimpleNamespace(config=settings))
+    monkeypatch.setattr(config, "aux_enabled", lambda: True)
+    monkeypatch.setattr(config, "_mk_client", lambda *args: fake)
+    orders = iter([True, False])
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: xs.reverse() if next(orders) else None)
+    client, _ = config.aux_clients_or(lambda: pytest.fail("unexpected fallback"))
+    assert len(client.chat.completions._layers) == 2
+    for _ in range(2):
+        assert extract_chat_content(asyncio.run(client.chat.completions.create(model="paid"))) == "ok"
+    assert calls == ["b", "a", "a"]
+
+
+# ==================== 辅助模型池：池内全部试完 → 备用端点（2026-12-13） ====================
+# 旧实现：单模型 8s、整池 24s。三个慢模型各吃 8s 后预算就满了，第 4 个（实测只有
+# agnes 能在 8s 内答）根本没被调用；且 8s 掐断会被当成线路故障，两轮就下线 180s。
+# 新实现：池内按剩余预算均分（总 30s，保证每个模型都被试到）、健康度优先、
+# 我们自己掐断的超时不下线、池全挂后立刻切 AUX_FALLBACK1/2（独立 30s）。
+
+def _pool_settings(**overrides):
+    base = dict(aux_model_pool="a,b", aux_api_key="fake",
+                aux_api_base="https://example.invalid/v1", zhipu_api_key="fake")
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _model_fake(routes, calls):
+    """按 `model` 名返回不同结果；值是异常就抛，是字符串就包成正常响应。"""
+    async def create(**kwargs):
+        model = kwargs.get("model")
+        calls.append(model)
+        outcome = routes.get(model)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome if isinstance(outcome, _Resp) else _ok(outcome)
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+
+def test_aux_pool_tries_all_pool_models_before_fallback(monkeypatch):
+    settings = _pool_settings(aux_fallback1_api_key="k1",
+                              aux_fallback1_api_base="https://fb.example/v1",
+                              aux_fallback1_model="paid")
+    calls = []
+    fake = _model_fake({"a": RuntimeError("a挂了"), "b": RuntimeError("b挂了"),
+                        "paid": "备用回答"}, calls)
+    monkeypatch.setattr(config, "_aux_clients_cache", None)
+    monkeypatch.setattr(config, "get_driver", lambda: SimpleNamespace(config=settings))
+    monkeypatch.setattr(config, "aux_enabled", lambda: True)
+    monkeypatch.setattr(config, "_mk_client", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: None)
+
+    client, _ = config.aux_clients_or(lambda: pytest.fail("不该回主链"))
+    chain = client.chat.completions
+    assert len(chain._layers) == 3, "池内 2 个 + AUX_FALLBACK1 一个"
+    assert chain._pool_size == 2
+    assert chain._fallback_budget == config._AUX_FALLBACK_BUDGET_SEC
+    resp = asyncio.run(chain.create(model="a"))
+    assert extract_chat_content(resp) == "备用回答"
+    assert calls == ["a", "b", "paid"], "池内两个都试过，才轮到备用端点"
+
+
+def test_pool_prefers_healthy_models_and_capped_timeouts_do_not_downline():
+    chain = _ChainCompletions(
+        [(SimpleNamespace(), "a", "a"), (SimpleNamespace(), "b", "b"),
+         (SimpleNamespace(), "paid", "paid")],
+        randomized=True, pool_size=2, pool_budget=30, fallback_budget=30)
+    chain._consecutive[0] = 2                       # a 真失败过，b 是健康的
+    assert chain._pick_pool() == [(1, True), (0, True), (2, False)]
+
+    chain._record_capped(0)                         # 我们自己把 a 掐断
+    assert 0 not in chain._down_until, "本轮预算没等到 ≠ 线路挂了，不能下线"
+    assert chain._slow[0] == 1
+
+
+def test_pool_capped_timeout_still_reaches_fallback(monkeypatch):
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs.get("model"))
+        if kwargs.get("model") == "slow":
+            await asyncio.sleep(0.05)
+            return _ok("太慢")
+        return _ok("备用回答")
+
+    client = SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create)))
+    chain = _ChainCompletions([(client, "slow", "slow"), (client, "paid", "paid")],
+                              randomized=True, pool_size=1, pool_budget=0.01,
+                              fallback_budget=5.0)
+    resp = asyncio.run(chain.create(model="slow"))
+    assert extract_chat_content(resp) == "备用回答"
+    assert calls == ["slow", "paid"]
+    assert 0 not in chain._down_until
+    assert chain._slow.get(0, 0) == 1
+
+
+def test_pool_and_fallback_all_timing_out_reports_pool_timeout():
+    async def create(**kwargs):
+        await asyncio.sleep(0.05)
+        return _ok("晚到")
+
+    client = SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create)))
+    chain = _ChainCompletions([(client, "slow", "slow"), (client, "paid", "paid")],
+                              randomized=True, pool_size=1, pool_budget=0.01,
+                              fallback_budget=0.01)
+    with pytest.raises(asyncio.TimeoutError, match="辅助模型池超时"):
+        asyncio.run(chain.create(model="slow"))
+
+
+
+async def test_vision_pool_shares_models_but_not_params_or_health(monkeypatch):
+    cfg = _pool_settings(aux_model_pool="agnes-3.0-flash,agnes-2.5-flash",
+                         vision_use_aux_pool=1, vision_pool_budget_sec=17,
+                         aux_fallback_budget_sec=0, aux_fallback1_api_key="fake",
+                         aux_fallback1_api_base="https://fb.invalid", aux_fallback1_model="paid")
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise asyncio.TimeoutError()
+        return _ok("看到了")
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(config, "_vision_client_cache", None)
+    monkeypatch.setattr(config, "_aux_clients_cache", None)
+    monkeypatch.setattr(config, "get_driver", lambda: SimpleNamespace(config=cfg))
+    monkeypatch.setattr(config, "aux_enabled", lambda: True)
+    monkeypatch.setattr(config, "_mk_client", lambda *a, **kw: fake)
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: None)
+    text = config._get_aux_clients()[0].chat.completions
+    vision = config.get_vision_client().chat.completions
+    assert len(text._layers) == len(vision._layers) == 2
+    assert text is not vision and vision._pool_budget == 17
+    await vision.create(model="old", extra_body={"reasoning_effort": "low"})
+    assert [c["model"] for c in calls] == cfg.aux_model_pool.split(",")
+    assert calls[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert "extra_body" not in calls[1]
+    assert not text._slow and vision._slow
+
+
+async def test_pool_each_model_gets_full_timeout_and_own_params(monkeypatch):
+    seen, limits = [], []
+    async def create(**params):
+        seen.append(params)
+        if len(seen) == 1:
+            raise asyncio.TimeoutError()
+        return _ok("ok")
+
+    async def record_timeout(request, timeout):
+        limits.append(timeout)
+        return await request
+
+    monkeypatch.setattr(config.asyncio, "wait_for", record_timeout)
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: None)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    chain = _ChainCompletions([(client, m, m) for m in ("minimaxai/minimax-m3.1-flash", "b")],
+                              randomized=True, pool_size=2, pool_budget=50)
+    await chain.create(model="unused", **constants.THINKING_DISABLED)
+    assert limits == [50, 50]
+    assert seen[0] == {"model": "minimaxai/minimax-m3.1-flash"}
+    assert seen[1] == {"model": "b", **constants.THINKING_DISABLED}
+
+
+async def test_pool_shared_limits_and_cancel(monkeypatch):
+    from src.plugins.chatbot import aux_runtime
+    from collections import Counter
+    monkeypatch.setattr(aux_runtime, "slots", aux_runtime.PoolSlots())
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: None)
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    seen = []
+
+    async def create(model):
+        seen.append(model)
+        if len(seen) == 4:
+            entered.set()
+        await gate.wait()
+        return _ok("ok")
+
+    mock = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    layers = [(mock, name, name) for name in "ab"]
+    chains = [_ChainCompletions(layers, randomized=True, pool_size=2, vision_pool=v)
+              for v in (False, True)]
+    jobs = [asyncio.create_task(chains[i % 2].create(model="unused")) for i in range(7)]
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert seen == ["a", "b", "a", "b"]
+        assert aux_runtime.slots.active == Counter(a=2, b=2)
+        jobs[0].cancel()
+        jobs[-1].cancel()
+        await asyncio.gather(jobs[0], jobs[-1], return_exceptions=True)
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(*jobs[1:-1]), 1)
+        assert len(seen) == 6
+        assert not aux_runtime.slots.active and not aux_runtime.slots.waiters
+    finally:
+        gate.set()
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+
+async def test_pool_global_cap_and_latency(monkeypatch):
+    from src.plugins.chatbot import aux_runtime
+    monkeypatch.setattr(aux_runtime, "slots", aux_runtime.PoolSlots())
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: None)
+    monkeypatch.setenv("AUX_MAX_CONCURRENCY", "2")
+    calls = []
+    gate = asyncio.Event()
+    ready = asyncio.Event()
+
+    async def create(model):
+        calls.append(model)
+        if len(calls) == 2:
+            ready.set()
+        await gate.wait()
+        return _ok("ok")
+
+    mock = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    chain = _ChainCompletions([(mock, m, m) for m in "abc"], randomized=True, pool_size=3)
+    chain._latency.update({0: 18, 1: 4, 2: 9})
+    jobs = [asyncio.create_task(chain.create(model="unused")) for _ in range(3)]
+    try:
+        await asyncio.wait_for(ready.wait(), 1)
+        assert sum(aux_runtime.slots.active.values()) == 2
+    finally:
+        gate.set()
+        await asyncio.gather(*jobs)
+    assert calls[:2] == ["b", "c"]
+
+
+async def test_parallel_failure_cancels_other_work():
+    from src.plugins.chatbot import aux_runtime
+    ended = asyncio.Event()
+
+    async def blocked():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.set()
+
+    async def fail():
+        raise ValueError("stop")
+
+    with pytest.raises(ValueError):
+        await aux_runtime.parallel(("a", blocked()), ("b", fail()))
+    assert ended.is_set()
+
+
+async def test_aux_site_failure_skips_siblings_then_uses_ordered_backups(monkeypatch):
+    import httpx
+    from openai import APIConnectionError
+    from src.plugins.chatbot import aux_runtime
+    error = APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+    error.__cause__ = httpx.ConnectError("offline")
+    calls = []
+    pool = _model_fake({"a": error, "b": "unexpected"}, calls)
+    backup = _model_fake({"gemini": RuntimeError("unavailable"), "deepseek": "ok"}, calls)
+    monkeypatch.setattr(config.random, "shuffle", lambda items: None)
+    chain = _ChainCompletions([(pool, "a", "a"), (pool, "b", "b"),
+                               (backup, "gemini", "gemini"), (backup, "deepseek", "deepseek")],
+                              randomized=True, pool_size=2, fallback_budget=30)
+    assert extract_chat_content(await chain.create(model="unused")) == "ok"
+    assert calls == ["a", "gemini", "deepseek"]
+    assert not aux_runtime.slots.active
+
+
+async def test_vision_model_pool_overrides_aux_pool_for_vision_only(monkeypatch):
+    cfg = _pool_settings(aux_model_pool="text-only,agnes-3.0-flash",
+                         vision_model_pool="agnes-3.0-flash,agnes-2.5-flash",
+                         vision_use_aux_pool=1, vision_pool_budget_sec=17,
+                         aux_fallback_budget_sec=0)
+    calls = []
+    fake = _model_fake({"agnes-3.0-flash": "a", "agnes-2.5-flash": "b",
+                        "text-only": "c"}, calls)
+    monkeypatch.setattr(config, "_vision_client_cache", None)
+    monkeypatch.setattr(config, "_aux_clients_cache", None)
+    monkeypatch.setattr(config, "get_driver", lambda: SimpleNamespace(config=cfg))
+    monkeypatch.setattr(config, "aux_enabled", lambda: True)
+    monkeypatch.setattr(config, "_mk_client", lambda *a, **kw: fake)
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: None)
+    vision = config.get_vision_client().chat.completions
+    assert [layer[1] for layer in vision._layers] == ["agnes-3.0-flash", "agnes-2.5-flash"]
+    assert config.vision_pool_total_budget() == 34
+    text = config._get_aux_clients()[0].chat.completions
+    assert [layer[1] for layer in text._layers] == ["text-only", "agnes-3.0-flash"]
+
+
+async def test_reply_pool_tries_heterogeneous_pool_then_ordered_fallbacks(monkeypatch):
+    cfg = SimpleNamespace(
+        reply_pool1_api_base="https://p1.invalid/v1", reply_pool1_api_key="k1",
+        reply_pool1_model="m1",
+        reply_pool2_api_base="https://p2.invalid/v1", reply_pool2_api_key="k2",
+        reply_pool2_model="m2",
+        reply_fallback1_api_base="https://fb1.invalid/v1", reply_fallback1_api_key="kf1",
+        reply_fallback1_model="fb1",
+        reply_fallback2_api_base="https://fb2.invalid/v1", reply_fallback2_api_key="kf2",
+        reply_fallback2_model="fb2",
+    )
+    used, fail = [], {"m1", "m2"}
+
+    def make_client(key, base, **kw):
+        async def create(**kwargs):
+            used.append((base, kwargs["model"], kwargs))
+            if kwargs["model"] in fail:
+                raise RuntimeError("down")
+            return _ok(f"from-{kwargs['model']}")
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    monkeypatch.setattr(config, "_reply_clients_cache", None)
+    monkeypatch.setattr(config, "get_driver", lambda: SimpleNamespace(config=cfg))
+    monkeypatch.setattr(config, "_mk_client", make_client)
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: None)
+
+    assert config.reply_enabled() is True, "只有池、没有 REPLY_API_KEY 也算启用"
+    client, _ = config._get_reply_clients()
+    chain = client.chat.completions
+    assert chain._pool_size == 2 and chain._randomized
+    assert [l[2] for l in chain._layers] == [
+        "m1（p1.invalid）", "m2（p2.invalid）",
+        "fb1（fb1.invalid）", "fb2（fb2.invalid）",
+    ]
+    assert chain._layers[0][0] is not chain._layers[1][0], "不同端点各自建 client"
+
+    resp = await chain.create(model="caller", messages=[])
+    assert extract_chat_content(resp) == "from-fb1"
+    assert used[0][0] == "https://p1.invalid/v1"
+    assert used[-1][1] == "fb1"
+
+    used.clear()
+    fail.discard("m2")
+    resp = await chain.create(model="caller", messages=[])
+    assert extract_chat_content(resp) == "from-m2"
+    assert [u[1] for u in used] == ["m1", "m2"]
+
+
+async def test_reply_pool_drops_unsupported_params_per_model(monkeypatch):
+    cfg = SimpleNamespace(
+        reply_pool1_api_base="https://mzl.invalid/v1", reply_pool1_api_key="k",
+        reply_pool1_model="gemini-2.5-flash",
+    )
+    seen = []
+
+    def make_client(key, base, **kw):
+        async def create(**kwargs):
+            seen.append(kwargs)
+            return _ok("ok")
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    monkeypatch.setattr(config, "_reply_clients_cache", None)
+    monkeypatch.setattr(config, "get_driver", lambda: SimpleNamespace(config=cfg))
+    monkeypatch.setattr(config, "_mk_client", make_client)
+
+    client, _ = config._get_reply_clients()
+    resp = await client.chat.completions.create(
+        model="caller", messages=[], temperature=0.85, frequency_penalty=0.3,
+        max_tokens=4096, extra_body={"thinking": {"type": "disabled"}},
+        reasoning_effort="none")
+    assert extract_chat_content(resp) == "ok"
+    kw = seen[0]
+    assert kw["model"] == "gemini-2.5-flash"
+    assert "reasoning_effort" not in kw and "extra_body" not in kw
+    assert kw["temperature"] == 0.85 and kw["frequency_penalty"] == 0.3
+
+
+async def test_aux_vision_backup_only_uses_gemini(monkeypatch):
+    cfg = _pool_settings(vision_fallback_to_gemini=1, vision_use_aux_pool=1,
+                         aux_fallback_budget_sec=30, vision_pool_budget_sec=50,
+                         aux_fallback1_api_key="fake", aux_fallback1_api_base="https://fb.invalid",
+                         aux_fallback1_model="gemini-test", aux_fallback2_api_key="fake",
+                         aux_fallback2_model="deepseek-flash")
+    calls = []
+    fake = _model_fake({"a": RuntimeError(), "b": RuntimeError(), "gemini-test": "ok"}, calls)
+    monkeypatch.setattr(config, "_vision_client_cache", None)
+    monkeypatch.setattr(config, "get_driver", lambda: SimpleNamespace(config=cfg))
+    monkeypatch.setattr(config, "_mk_client", lambda *a, **kw: fake)
+    monkeypatch.setattr(config.random, "shuffle", lambda items: None)
+    chain = config.get_vision_client().chat.completions
+    assert config.vision_pool_total_budget() == 130
+    assert [layer[1] for layer in chain._layers] == ["a", "b", "gemini-test"]
+    assert extract_chat_content(await chain.create(model="unused")) == "ok"
+    assert calls == ["a", "b", "gemini-test"]
+    cfg.aux_fallback1_model = "deepseek-flash"
+    assert config._vision_backup() is None

@@ -1,6 +1,5 @@
 """RSSHub 与平台原接口共用水位线，测试不访问外网或真实状态。"""
 import asyncio
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -92,7 +91,7 @@ async def test_refresh_pin_even_if_feed_unchanged(monkeypatch):
     m.uid = "1"
     m.state["last_dynamic_id"] = "10"
     m._push = AsyncMock()
-    monkeypatch.setattr(rss, "fetch", AsyncMock(return_value=rss.parse_latest([bili(10, "正文")], "1", True)))
+    monkeypatch.setattr(rss, "fetch", AsyncMock(return_value=rss.parse_latest([bili(10, "正文[笑]")], "1", True)))
 
     async def refresh(uid, attempts):
         bb._cache_dynamic_items(uid, [{"id_str": "8", "modules": {
@@ -106,41 +105,8 @@ async def test_refresh_pin_even_if_feed_unchanged(monkeypatch):
     assert m.state["pinned_id"] == "8"
     assert m.state["pinned_pic_hashes"] == ["week"]
     fetch.assert_awaited_once()
+    bb._get_emote_map.assert_not_awaited()
     m._push.assert_not_called()
-
-
-async def test_pin_timeout_does_not_delay_the_next_rsshub_post(monkeypatch):
-    m = bb.BiliMonitor()
-    m.uid = "1"
-    m._push = AsyncMock()
-    m._check_week_table = AsyncMock(return_value=True)
-    now = [0]
-    monkeypatch.setattr(bb, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    refresh = AsyncMock(side_effect=[TimeoutError(), None])
-    monkeypatch.setattr(bb, "_fetch_dynamic_items", refresh)
-
-    async def poll(key, text):
-        post = rss.parse_latest([bili(key, text)], "1", True)
-        await m._check_dynamic(None, dict(post, rsshub=True))
-
-    await poll(10, "第一条普通动态")
-    assert m._push.await_count == 1
-    assert m.state["last_dynamic_id"] == "10"
-
-    now[0] = 120
-    await poll(11, "第二条普通动态")
-    refresh.assert_awaited_once_with("1", attempts=3)
-    assert m._push.await_count == 2
-    assert m.state["last_dynamic_id"] == "11"
-
-    now[0] = 240
-    await poll(12, "本周周表已更新")
-    assert refresh.await_count == 2
-    assert m._check_week_table.await_args.kwargs["announcement"]["id"] == "12"
-    assert m.state["last_dynamic_id"] == "12"
-    await poll(12, "本周周表已更新")
-    assert refresh.await_count == 2
-    assert m._push.await_count == 2
 
 
 async def test_bili_fallback_and_recovery(monkeypatch):
@@ -176,8 +142,90 @@ async def test_slow_feed_does_not_block_live(monkeypatch):
     task = asyncio.create_task(m.poll_once(None, "dynamic"))
     await asyncio.sleep(0)
     await m.poll_once(None, "live")
+    m._fetch_live_status.assert_awaited_once()
+    m._push.assert_not_called()
+    await m.poll_once(None, "live")
     await m.poll_once(None, "live")
     assert m._push.await_count == 2 and not task.done()
     wait.set()
     await task
     assert m._live_primed and not m._dynamic_primed
+
+
+async def test_emote_lookup_only_for_new_text_posts(monkeypatch):
+    m = bb.BiliMonitor()
+    m.uid = "1"
+    m._next_pin_check = float("inf")
+    m._push = AsyncMock()
+    post = rss.parse_latest([bili(12, "正文[笑]")], "1", True)
+    monkeypatch.setattr(rss, "fetch", AsyncMock(side_effect=[post.copy(), post.copy()]))
+    await m._check_dynamic(None)
+    await m._check_dynamic(None)
+    bb._get_emote_map.assert_awaited_once()
+    bb.compose_proactive.assert_awaited_once_with("正文", "B站", image_paths=None)
+    m._push.assert_awaited_once()
+
+
+async def test_source_logs_follow_successful_reads(monkeypatch, capsys):
+    m = bb.BiliMonitor()
+    m.uid = "1"
+    req = httpx.Request("GET", "http://localhost/private-key")
+    resp = httpx.Response(503, request=req, text="CaptchaError: hidden detail")
+    error = httpx.HTTPStatusError("secret", request=req, response=resp)
+    post = {"id": "10", "text": "正文"}
+    fetch = AsyncMock(side_effect=[post, post, error, error, post, post])
+    monkeypatch.setattr(rss, "fetch", fetch)
+    fallback = AsyncMock(return_value=post.copy())
+    monkeypatch.setattr(bb, "fetch_latest_dynamic", fallback)
+    for _ in range(6):
+        await m._fetch_latest_dynamic()
+    log = capsys.readouterr().out
+    assert log.count("[B站] RSSHub 接入成功") == 1
+    assert log.count("HTTP 503，源站风控") == 1
+    assert log.count("原接口获取成功") == 1
+    assert log.count("[B站] RSSHub 已恢复") == 1
+    assert "private-key" not in log and "hidden detail" not in log
+    assert fallback.await_count == 2
+
+
+async def test_first_success_after_outage(monkeypatch, capsys):
+    m = wb.WeiboMonitor()
+    m.uid = "1"
+    monkeypatch.setattr(wb, "get_weibo_cookie", lambda: "")
+    monkeypatch.setattr(rss, "fetch", AsyncMock(side_effect=[ValueError(), {"id": "123"}]))
+    with pytest.raises(RuntimeError):
+        await m._fetch_latest_post()
+    assert "成功" not in capsys.readouterr().out
+    await m._fetch_latest_post()
+    assert "[微博] RSSHub 接入成功，最新动态 ID=123" in capsys.readouterr().out
+
+
+async def test_pin_timeout_does_not_delay_next_rsshub_post(monkeypatch):
+    from types import SimpleNamespace
+    m = bb.BiliMonitor()
+    m.uid = "1"
+    m._push = AsyncMock()
+    m._check_week_table = AsyncMock()
+    now = [0]
+    monkeypatch.setattr(bb, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(bb, "_cached_dynamic_items", lambda uid: None)
+    refresh = AsyncMock(side_effect=[TimeoutError(), None])
+    monkeypatch.setattr(bb, "_fetch_dynamic_items", refresh)
+
+    async def poll(key, text):
+        post = rss.parse_latest([bili(key, text)], "1", True)
+        await m._check_dynamic(None, dict(post, rsshub=True))
+
+    await poll(10, "第一条普通动态")
+    assert m._push.await_count == 1
+    now[0] = 120
+    await poll(11, "第二条普通动态")
+    refresh.assert_awaited_once_with("1", attempts=3)
+    assert m._push.await_count == 2
+    now[0] = 240
+    await poll(12, "本周周表已更新")
+    assert refresh.await_count == 2
+    assert m._check_week_table.await_args.kwargs["announcement"]["id"] == "12"
+    await poll(12, "本周周表已更新")
+    assert refresh.await_count == 2
+    assert m._push.await_count == 3

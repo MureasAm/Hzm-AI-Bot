@@ -198,7 +198,7 @@ def _extract_face_text(msg) -> str:
         if text:
             return text.lstrip("/")
         fid = seg.data.get("id")
-        if fid:
+        if fid is not None and fid != "":
             # 兜底：NapCat 没给 faceText 时，用 QQ 客户端自带的 id→名字表还原。
             # 否则会退化成"QQ表情6"，模型完全不知道那是什么表情（实测踩坑）。
             return face_name(fid) or f"QQ表情{fid}"
@@ -313,7 +313,7 @@ def _extract_quote_text(event, forward_detail: str = "") -> str:
 
     if not text:
         # 引用的不是文字（图/语音/转发卡片…）：没有正文可引，但**不能让引用整个丢失**。
-        # 用"引的是什么类型"指路，她才知道该怎么接（曾静默丢弃 → 她只能反问"你指的是哪种效果"）。
+        # 用"引的是什么类型"指路，她才知道该怎么接（曾静默丢弃 → 她只能反问"调成哪样啊"）。
         if not whats:
             return ""   # 引用了一条空消息（没有任何段），没什么可指路的
         # 引的是**转发卡片**时，forward_detail 是取回来的内容摘要——
@@ -379,19 +379,15 @@ def _nested_forward_ids(content) -> list:
 
 
 async def _expand_nested_forwards(bot, content, depth: int = 0):
-    """把 content 里的**内层转发段**取回来、递归展开成文字段；其余段原样保留。
-
-    为什么要它（2026-09-29 用户实测）：她转发的那条记录里**还套着一条记录**
-    （"蓝泽大肥鱼被拉进群后的暴力发言"就在里层）。旧实现遇到内层 forward 段直接跳过，
-    摘要于是只剩"有人在群里发图并接话，提到自己这儿还有'攻击的'"——
-    **真正的内容一个字都没进上下文**，粉丝接着问"能不能按这个例子的方式回答"，
-    她手里没有任何可关联的东西。
-    """
-    if depth >= _NESTED_FORWARD_MAX_DEPTH or not _nested_forward_ids(content):
+    """按原顺序展开内层聊天记录，达到深度上限时保留转发占位符。"""
+    if depth >= _NESTED_FORWARD_MAX_DEPTH:
+        return content
+    nested_ids = _nested_forward_ids(content)
+    if not nested_ids:
         return content
     if isinstance(content, str):
         out = content
-        for fid in _nested_forward_ids(content):
+        for fid in nested_ids:
             inner = await _fetch_nested(bot, fid, depth)
             out = out.replace(f"[CQ:forward,id={fid}]", inner, 1)
         return out
@@ -418,50 +414,42 @@ async def _fetch_nested(bot, fid: str, depth: int) -> str:
     return f"［内层转发：{inner}］" if inner else "［内层转发，但里面没有文字内容］"
 
 
-async def _render_forward_deep(bot, resp, depth: int = 0) -> str:
-    """`_render_forward` 的**递归**版：内层转发也取回来展开。
-
-    `_render_forward`（同步、不联网）保留给不需要展开的场景与测试；
-    真正的取回走这里。
-    """
-    nodes = []
+def _forward_nodes(resp):
+    """兼容 OneBot 的单复数键、裸数组和 data 包装。"""
     if isinstance(resp, dict):
         nodes = resp.get("message") or resp.get("messages") or []
     elif isinstance(resp, list):
         nodes = resp
+    else:
+        return
+    for node in nodes:
+        if isinstance(node, dict):
+            data = node.get("data") if isinstance(node.get("data"), dict) else node
+            yield data, data.get("content") or data.get("message") or ""
+
+
+def _forward_line(node: dict, content) -> str:
+    text = _flatten_forward_content(content)
+    if not text:
+        return ""
+    nick = str(node.get("nickname") or node.get("name") or "").strip()
+    return f"{nick}：{text}" if nick else text
+
+
+async def _render_forward_deep(bot, resp, depth: int = 0) -> str:
+    """在线渲染先逐条展开内层转发，再按原顺序拼接非空行。"""
     lines = []
-    for nd in nodes:
-        if not isinstance(nd, dict):
-            continue
-        d = nd.get("data") if isinstance(nd.get("data"), dict) else nd
-        content = d.get("content") or d.get("message") or ""
-        content = await _expand_nested_forwards(bot, content, depth)
-        text = _flatten_forward_content(content)
-        if not text:
-            continue
-        nick = str(d.get("nickname") or d.get("name") or "").strip()
-        lines.append(f"{nick}：{text}" if nick else text)
+    for node, content in _forward_nodes(resp):
+        expanded = await _expand_nested_forwards(bot, content, depth)
+        if line := _forward_line(node, expanded):
+            lines.append(line)
     return "\n".join(lines)
 
 
 def _render_forward(resp) -> str:
-    """把 get_forward_msg 的返回拍成「昵称：内容」逐行。认不出的形状返回空串。"""
-    nodes = []
-    if isinstance(resp, dict):
-        nodes = resp.get("message") or resp.get("messages") or []
-    elif isinstance(resp, list):
-        nodes = resp
-    lines = []
-    for nd in nodes:
-        if not isinstance(nd, dict):
-            continue
-        d = nd.get("data") if isinstance(nd.get("data"), dict) else nd
-        text = _flatten_forward_content(d.get("content") or d.get("message") or "")
-        if not text:
-            continue
-        nick = str(d.get("nickname") or d.get("name") or "").strip()
-        lines.append(f"{nick}：{text}" if nick else text)
-    return "\n".join(lines)
+    """离线渲染保留内层转发的占位符。"""
+    lines = (_forward_line(node, content) for node, content in _forward_nodes(resp))
+    return "\n".join(line for line in lines if line)
 
 
 async def _fetch_forward_summary(bot, fid: str) -> tuple[bool, str]:
@@ -487,50 +475,44 @@ async def _fetch_forward_summary(bot, fid: str) -> tuple[bool, str]:
     return True, (f"共 {n} 条：{summary}" if summary else f"共 {n} 条（内容较长没细看）")
 
 
-async def _quoted_forward_detail(event, bot) -> str:
-    """引用的那条消息**自己是一条转发聊天记录**时，把里面的内容取回来（摘要）。
+def _first_forward_id(segments) -> str:
+    """直接转发与引用转发都只读取第一张带有效 ID 的卡片。"""
+    for segment in segments:
+        if segment.type == "forward":
+            fid = str(segment.data.get("id") or "").strip()
+            if fid:
+                return fid
+    return ""
 
-    转发卡片可能没有纯文本。遇到这类引用，尝试读取转发摘要，避免只留下指代。
-    """
+
+async def _quoted_forward_detail(event, bot) -> str:
+    """引用的转发卡片没有纯文本，需取回摘要才能让「这样」等指代有落点。"""
     reply = getattr(event, "reply", None)
     if reply is None:
         return ""
     try:
-        segs = list(reply.message)
+        segments = list(reply.message)
     except Exception:
         return ""
-    for seg in segs:
-        if seg.type != "forward":
-            continue
-        fid = str(seg.data.get("id") or "").strip()
-        if not fid:
-            continue
-        ok, inner = await _fetch_forward_summary(bot, fid)
-        print(f"[转发] 引用里的转发：{'已取回' if ok else inner}")
-        return inner
-    return ""
+    fid = _first_forward_id(segments)
+    if not fid:
+        return ""
+    ok, inner = await _fetch_forward_summary(bot, fid)
+    print(f"[转发] 引用里的转发：{'已取回' if ok else inner}")
+    return inner
 
 
 async def _extract_forward_text(event, bot) -> str:
-    """把"用户转发的聊天记录"取回并**摘要**成可注入的一段；没有转发返回空串。
-
-    取回走 `bot.get_forward_msg`（走 Bot.__getattr__ → call_api，OneBot 标准动作）。
-    **只注入摘要、不注入原文**：转发几十条几千字，原文会挤爆上下文——
-    详见 core.summarize_forward 的说明。
-    """
+    """只注入转发摘要，避免长聊天记录挤占上下文。"""
     try:
-        segs = list(event.get_message())
+        segments = list(event.get_message())
     except Exception:
         return ""
-    for seg in segs:
-        if seg.type != "forward":
-            continue
-        fid = str(seg.data.get("id") or "").strip()
-        if not fid:
-            continue
-        ok, inner = await _fetch_forward_summary(bot, fid)
-        return f"[转发的聊天记录（{inner}）]" if ok else f"[转发了一条聊天记录，{inner}]"
-    return ""
+    fid = _first_forward_id(segments)
+    if not fid:
+        return ""
+    ok, inner = await _fetch_forward_summary(bot, fid)
+    return f"[转发的聊天记录（{inner}）]" if ok else f"[转发了一条聊天记录，{inner}]"
 
 
 @chat.handle()
@@ -545,39 +527,25 @@ async def _handle_chat(bot: Bot, event: Event):
 
     event_time = float(getattr(event, "time", 0) or time.time())
     msg = event.get_message()
-    user_msg = msg.extract_plain_text().strip()
-    authored_text = user_msg
+    authored_text = msg.extract_plain_text().strip()
+    parts = []
+    for seg in msg:
+        if seg.type == "text":
+            parts.append(seg.data.get("text", ""))
+        elif seg.type == "face" and (name := _extract_face_text((seg,))):
+            parts.append(f"[表情：{name}]")
+    user_msg = "".join(parts).strip()
     image_sources = _extract_image_sources(msg)
-    face_text = _extract_face_text(msg)
 
-    # 引用回复：把"引用了哪条"放到消息最前——它是这条消息的语境，不是新内容。
-    # 引用的那条**本身是转发卡片**时，正文取不到 → 单独把里面的内容取回来（摘要）
+    # 顺序固定为点名、转发、引用、正文。私聊保留原始 authored_text 供意图判定。
     quote_text = _extract_quote_text(event, await _quoted_forward_detail(event, bot))
-    if quote_text:
-        user_msg = f"{quote_text} {user_msg}".strip() if user_msg else quote_text
-
-    # 合并转发：取回聊天记录 → 摘要 → 注入（只注入摘要，原文不进上下文）
     forward_text = await _extract_forward_text(event, bot)
-    if forward_text:
-        user_msg = f"{forward_text} {user_msg}".strip() if user_msg else forward_text
-
-    # QQ 内置表情（face）：把含义转成消息，纯表情也能回应
-    if face_text:
-        face_msg = f"[表情：{face_text}]"
-        user_msg = f"{user_msg} {face_msg}".strip() if user_msg else face_msg
-
     is_private = getattr(event, "message_type", "private") == "private"
-
-    # @ 她本人：放进文本最前面（同上，是这条消息的语境）。
-    # 两个作用：① 群里"点名必接"能命中 ② **只 @ 不带字**的消息不再被当空消息丢掉。
     at_self = _extract_at_self(msg, event, is_group=not is_private)
-    if at_self:
-        user_msg = f"{AT_SELF_MARK} {user_msg}".strip() if user_msg else AT_SELF_MARK
+    context = (AT_SELF_MARK if at_self else "", forward_text, quote_text, user_msg)
+    user_msg = " ".join(part for part in context if part)
 
-    # **只含"我们没解析的段"的消息不能静默丢掉**（卡片/文件/视频/位置/残留的 reply 段…）：
-    # 这类消息 `extract_plain_text()` 是空的、又没有图/表情，会掉进下面"空消息"那一行
-    # **一声不响地消失**——连一条日志都没有。
-    # 留下类型占位，避免无文字的转发或卡片从读秒窗口中静默消失。
+    # 卡片、视频等没有正文的消息也要进窗口，避免后续追问丢失指代。
     if not user_msg and not image_sources:
         unknown = [seg for seg in msg
                    if seg.type not in ("text", "at", "reply", "image", "face")]

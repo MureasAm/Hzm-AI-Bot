@@ -3,12 +3,12 @@
 来源（全部同步 CPU，query 向量由调用方传入，全程只调 1 次 embedding）：
 - corpus        背景记忆（persona/injection/11_corpus/corpus_vectors.json）        → 走 RRF
 - behavior      行为触发（L3 LLM 意图分类 + behavior_keywords 判别词兜底，不走 embedding）→ 走 RRF
-- preference    偏好事实（**按 keywords 子串命中**，不再向量检索）    → 命中才带，不走 RRF
+- preference    此模块提供词面与关系候选；用户聊天可用 preference_index 再按语义补位 → 独立确认
 - core_story    核心记忆（persona/injection/05_core_stories/core_story_vectors.json）    → 命中才带，不走 RRF
 
 **判据怎么选**（2026-09-26 定，别再搞混）：说法千变万化、要从 N 条里挑 → 向量 + LLM 判（corpus）；
 类别少、任务其实是"给这句话归类" → 分类（behavior）；类别名能被用户直接说出来 → 子串命中（preference/terms）。
-**preference 原本也用向量，是"用检索工具干关键词的活"**，已改掉（地板压在正例上）。
+偏好按余弦排序补充候选后仍需确认用途；历史实验中直接用余弦阈值决定注入容易误取。
 
 corpus/behavior 两路走加权 RRF 融合（score = w/(k+rank)），再条数截断 + 字符预算截断，
 只注入本轮真正相关的信息；preference/core_story 是身份事实层，命中才带、不占检索预算。
@@ -499,10 +499,8 @@ def retrieve_preferences(user_query: str, top_n: int = PREFERENCE_TOP_N,
     `extra_ids`：关联边（`has_preference`）指过来的偏好 id，**排在最前**——
     它代表"这轮话题顺着作品/作者落到了她的喜好上"，比碰巧撞上的关键词更该带。
 
-    **为什么不用向量了**：偏好是"类别 + 一串用户能直接说出的词"（食物 / 水果 / 猫狗…），
-    跟 terms 同构。而实测余弦的噪声地板 0.565 **插在正例正中间**（正例 0.501/0.552/0.590），
-    任何阈值都分不开（试过提到 0.63，噪声挡住了正例一起被杀）。改用确定性命中：
-    零成本、可解释、可人工审、能写测试。
+    这条直接匹配路径也供广播使用。用户聊天还可由 material_retrieval 使用独立的
+    问句向量排名补充候选，再按整轮语境筛选真实可用的偏好。
 
     **pattern（可选）**：正则命中，和 terms.json 同一套（见 core.py 的名词库匹配）。
     子串做不到的场景——如"吃"会撞"吃什么药/吃瓜"，用负向断言排除。**子串法的天花板就在这**：

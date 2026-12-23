@@ -28,6 +28,20 @@ _ADDRESS_HISTORY = re.compile(
     r"(?:怎么|怎样|如何)(?:称呼|叫|喊)(我|你|灰泽满)(?!自己)"
     r"|(?:称呼|叫|喊)(?:过)?(我|你|灰泽满)(?:为)?(?:什么|啥|哪些)"
 )
+_NAMED_ADDRESS_HISTORY = re.compile(
+    r"(?:^|[。！？?!；;，,\n])\s*(?:那|所以)?(?:你|灰泽满|小满)"
+    r"(?:不是)?(?:以前|之前|曾经|上次|当时|刚才|刚刚)"
+    r"(?:是不是|不是|有没有|就|也|一直)?(?:叫|喊|称呼)(?:过)?我(?:为)?\s*"
+    r'(?P<quoted>[「『“"])?(?P<name>[\w·-]{1,20}?)[」』”"]?\s*'
+    r"(?:[吗么嘛][。！？!?]*|[？?]+)(?=[ \t]*(?:$|\n))"
+)
+_ASKED_TO_ACT = re.compile(
+    r"(?:去|帮|先|别|不要|把|记得)(?=.)|(?:写|做)作业|睡觉|起床|吃饭|喝水|"
+    r"看(?:直播|书)|(?:叫|喊|称呼)(?:你|我|他|她)"
+)
+_ADDRESS_DENIAL = re.compile(
+    r"(?:没(?:有)?|从未|不曾|哪有|什么时候)(?:这么|这样|那样)?(?:叫|喊|称呼)(?:过)?"
+)
 _ALIAS_QUESTION = re.compile(
     r"^(?:那(?:个)?|所以|请问|(?:你|我)(?:刚才)?说的)?\s*"
     r"[「『“\"]?([\w·-]{1,20}?)[」』”\"]?\s*"
@@ -112,7 +126,21 @@ def _clarified_alias(query: str) -> str:
     return match[1] if match and match[1] not in {"你", "我", "他", "她", "那", "这"} else ""
 
 
+def _named_historical_address(query: str) -> str:
+    match = _NAMED_ADDRESS_HISTORY.search(author_text(query))
+    if not match:
+        return ""
+    name = match["name"]
+    if name in {"你", "我", "他", "她", "什么", "啥", "哪些", "自己"}:
+        return ""
+    if not match["quoted"] and _ASKED_TO_ACT.match(name):
+        return ""
+    return name
+
+
 def _historical_address_role(query: str) -> str:
+    if _named_historical_address(query):
+        return "assistant"
     query = author_text(query)
     match = _ADDRESS_HISTORY.search(query) if _looking_back(query) else None
     if not match:
@@ -153,6 +181,9 @@ def needs_recall(query: str, *, reference_ids=()) -> bool:
     if _looking_back(query) and (_NICKNAME.search(query) or _PROMISE.search(query)):
         return True
     if _MEMORY_QUESTION.search(query):
+        return True
+    if re.search(r"(?:还记得|记不记得).{0,10}(?:上次|那次|当时|之前|以前)|"
+                 r"(?:我上次|我之前|我那次|上次我|之前我).{1,24}(?:哪天|什么时候|还记得|怎么回事)", query):
         return True
     return bool(speech and (_PAST.search(query) or _ABS_DATE.search(query)
                             or _REL_DATE.search(query) or _PERIOD.search(query) or _CLOCK.search(query)))
@@ -276,6 +307,8 @@ def _history_query(query: str, now: datetime) -> tuple[str, tuple[str, ...], flo
     if not anchor and re.search(r"聊天记录|对话记录", bare):
         actor = ""
     role = "user" if actor == "我" else "assistant" if actor in {"你", "灰泽满"} else ""
+    if not anchor and re.search(r"(?:还记得|记不记得).{0,10}(?:上次|那次|当时|之前|以前)", bare):
+        role = ""
 
     terms = tuple(_QUOTED_TEXT.findall(query)[:3])
     if not terms:
@@ -293,7 +326,7 @@ _MEMORY_STATE = {
     "current": "目前仍在记忆中",
     "past": "历史事实",
     "superseded": "已被更新或撤回",
-    "expired": "已过有效期",
+    "expired": "已过有效期，仅代表当时的情况，计划是否完成未知",
 }
 
 
@@ -337,37 +370,69 @@ def _alias_identity_context(store, user_id: str, alias: str) -> str:
     )
 
 
+def _direct_address_turns(turns: list[dict], names: tuple[str, ...]) -> list[dict]:
+    # 同一个称呼可能被讨论、引用或否认。这里只采纳明确用来接话的实例。
+    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    vocative = re.compile(
+        rf"(?:^|[，,。！？!?；;：:\n])\s*(?:(?:晚安|早安|早上好|你好|嗨)\s*)?(?:{alternatives})"
+        r"(?=$|[，,。！？!?；;：:\s～~]|快去|快点|早点|赶紧|别|你(?:快|先|在|要|也|怎么))",
+        re.IGNORECASE,
+    )
+    result = []
+    for turn in turns:
+        unquoted = _QUOTED_TEXT.sub(" ", author_text(turn["reply"]))
+        if vocative.search(unquoted) and not _ADDRESS_DENIAL.search(unquoted):
+            result.append(turn)
+    return result[:3]
+
+
 def _general_history(store, user_id: str, query: str, now: datetime, reference_ids=()) -> tuple[list[str], bool]:
     role, terms, since, until = ("", (), None, None) if reference_ids else _history_query(query, now)
     literal = bool(_QUOTED_TEXT.search(query))
     address_role = _historical_address_role(query) if not reference_ids else ""
+    address_name = _named_historical_address(query) if address_role == "assistant" else ""
     if address_role:
         role = address_role
-        terms = tuple(_QUOTED_NICKNAME.findall(query)[:3]) or tuple(dict.fromkeys(
-            name for owner, aliases, _ in _address_records(store, user_id) if owner == role
-            for name in aliases if name
-        ))[:6]
+        if address_name:
+            terms = (address_name,)
+        else:
+            terms = tuple(_QUOTED_NICKNAME.findall(query)[:3]) or tuple(dict.fromkeys(
+                name for owner, aliases, _ in _address_records(store, user_id) if owner == role
+                for name in aliases if name
+            ))[:6]
     topic = " ".join(terms)
     memories = []
     events = []
     if topic and role != "assistant" and not (literal or address_role):
-        memories = store.history_references(user_id, topic, limit=2)
-        events = event_memory.history_references(user_id, topic, limit=2)
+        local_now = now.astimezone(_CST).replace(tzinfo=None)
+        memories = store.history_references(user_id, topic, limit=2, now=local_now)
+        events = event_memory.history_references(user_id, topic, limit=2, now=local_now, include_expired=True)
     refs = reference_ids or tuple(dict.fromkeys(
         item["turn_id"] for item in (*memories, *events) if item.get("turn_id")))
+    addresses_to_user = terms if address_role == "assistant" else ()
+    limit = 1 if not terms and not reference_ids and _LAST.search(query) else 3
+    if addresses_to_user:
+        # 近轮对名字的讨论可能排在旧称呼之前，稍多取几条再核对用法。
+        limit = 12
     turns = reply_evidence.recall_turns(
         user_id, turn_ids=refs, terms=terms, role=role, since=since, until=until,
-        limit=1 if not terms and not reference_ids and _LAST.search(query) else 3,
+        limit=limit,
         include_legacy=not reference_ids, fuzzy=not (literal or address_role),
         use_recent=not terms and not reference_ids and bool(
             since is not None or _DIRECT_HISTORY.search(query) or _SPEECH.search(query) or address_role),
     )
+    if addresses_to_user:
+        turns = _direct_address_turns(turns, addresses_to_user)
     lines = []
     if since is None and until is None:
-        lines.extend(f"记忆摘要 {_quote(item['text'], 110)}（{_MEMORY_STATE[item['status']]}）。"
+        lines.extend(f"记忆摘要 {item['observed_at'][:10]} {_quote(item['text'], 110)}（{_MEMORY_STATE[item['status']]}）。"
                      for item in memories)
-        if not turns:
-            lines.extend(f"事件摘要 {_quote(item['text'], 110)}。" for item in events)
+        for item in events:
+            if item.get("expired"):
+                lines.append(f"事件摘要 {item['observed_at'][:10]} {_quote(item['text'], 110)}"
+                             f"（{_MEMORY_STATE['expired']}）。")
+            elif not turns:
+                lines.append(f"事件摘要 {_quote(item['text'], 110)}（历史记录）。")
     grounded = False
     for turn in turns:
         incoming = turn.get("incoming") or []

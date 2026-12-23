@@ -231,6 +231,22 @@ def log_turn(target_id: str, is_group: bool, user_text: str, reply: str,
         print(f"⚠️ 聊天记录写入失败（忽略）: {e}")
 
 
+def log_understanding_trace(record: dict) -> None:
+    """把一次理解前置的结构化输出/输入追加到 `data/understanding_trace.jsonl`（可溯源）。
+
+    与 chat_log 同级：真实聊天记录，不入库；写失败静默，不影响聊天。
+    """
+    if os.environ.get("UNDERSTANDING_LOG", "1") == "0":
+        return
+    try:
+        path = LOG_DIR.parent / "understanding_trace.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print(f"⚠️ 理解前置轨迹写入失败（忽略）: {e}")
+
+
 def log_leak_guard(original: str, reason: str, rewritten: str = "", outcome: str = "") -> None:
     """记一次"规划式泄露"兜底：原文、命中特征、重写结果。
 

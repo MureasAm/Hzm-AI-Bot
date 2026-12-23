@@ -14,7 +14,9 @@ import json
 import os
 import re
 import time
+import tempfile
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -231,6 +233,21 @@ def run_audit(args) -> None:
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
+@contextmanager
+def isolated_memory_dirs():
+    """CLI only. Keep auxiliary stores out of the live profile, even on failed replays."""
+    from src.plugins.chatbot import daily_memory, event_memory
+
+    daily, events = daily_memory._DEFAULT_STORE, event_memory.EVENT_DIR
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            daily_memory._DEFAULT_STORE = daily_memory.DailyStore(Path(tmp) / "daily")
+            event_memory.EVENT_DIR = Path(tmp) / "events"
+            yield
+        finally:
+            daily_memory._DEFAULT_STORE, event_memory.EVENT_DIR = daily, events
+
+
 async def replay(
     *,
     paths: list[Path],
@@ -254,10 +271,6 @@ async def replay(
     api_key = _common.get_api_key("OPENAI_API_KEY")
     if not api_key:
         raise ValueError("未检测到 OPENAI_API_KEY")
-    client = AsyncOpenAI(
-        api_key=api_key,
-        base_url=_common.get_openai_base_url(),
-    )
     out_dir = _safe_replay_dir(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     # 每次回放都是"从头重建"：store 会 *加载* 已存在的 state_file 再往上叠，
@@ -272,32 +285,31 @@ async def replay(
 
     turns = 0
     accepted = 0
+    client = AsyncOpenAI(api_key=api_key, base_url=_common.get_openai_base_url())
     try:
-        for record in iter_private_turns(paths, limit=limit):
-            turns += 1
-            try:
-                timestamp = float(record.get("t") or 0)
-            except (TypeError, ValueError):
-                timestamp = 0
-            observed_at = datetime.fromtimestamp(timestamp) if timestamp > 0 else datetime.now()
-            # A six-hour evidence bucket is only an offline replay scope.  Runtime
-            # shadow extraction uses the live topic/session timestamp from core.
-            scope = f"{record['session']}:{int(timestamp // (6 * 3600)) if timestamp else turns}"
-            items = await extract_and_ingest(
-                client=client,
-                model=_common.get_model_name(),
-                store=store,
-                user_id=str(record["session"]),
-                user_text=str(record["user"]),
-                assistant_text=str(record["reply"]),
-                session_id=scope,
-                observed_at=observed_at,
-            )
-            accepted += len(items)
+        with isolated_memory_dirs():
+            for record in iter_private_turns(paths, limit=limit):
+                turns += 1
+                try:
+                    timestamp = float(record.get("t") or 0)
+                except (TypeError, ValueError):
+                    timestamp = 0
+                observed_at = datetime.fromtimestamp(timestamp) if timestamp > 0 else datetime.now()
+                # Six-hour evidence buckets are only used by offline replay.
+                scope = f"{record['session']}:{int(timestamp // (6 * 3600)) if timestamp else turns}"
+                items = await extract_and_ingest(
+                    client=client,
+                    model=_common.get_model_name(),
+                    store=store,
+                    user_id=str(record["session"]),
+                    user_text=str(record["user"]),
+                    assistant_text=str(record["reply"]),
+                    session_id=scope,
+                    observed_at=observed_at,
+                )
+                accepted += len(items)
     finally:
         await client.close()
-        if zhipu is not None:
-            await zhipu.close()
 
     report = build_audit_report(load_state(out_dir / "replay_shadow.json"))
     report.update({"turns_replayed": turns, "accepted_updates": accepted})
@@ -401,6 +413,8 @@ async def rebuild(*, paths, limit: int | None = None, gate: bool = True) -> dict
                 print(f"[rebuild] 一轮失败（跳过）: {exc!r}")
     finally:
         await client.close()
+        if zhipu is not None:
+            await zhipu.close()
 
     report = build_audit_report(load_state(DEFAULT_STATE_FILE))
     report.update({"turns_rebuilt": turns, "accepted_updates": accepted})

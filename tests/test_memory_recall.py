@@ -249,6 +249,68 @@ def test_historical_address_queries_respect_who_called_whom(tmp_path):
     assert reply not in result
 
 
+def test_named_historical_address_retrieves_old_direct_use_instead_of_recent_denial(tmp_path):
+    store = _store(tmp_path)
+    prior_reply = "晚安，松塔哥快去睡吧。"
+    chatlog.log_turn("111", False, "晚安呀", prior_reply)
+    chatlog.log_turn("111", True, "群聊", "松塔哥，群里见。")
+    chatlog.log_turn("222", False, "晚安呀", "松塔哥，另一个会话。")
+    assert reply_evidence.record_part(
+        "111", "denial", 0, "松塔哥又是什么东西，灰泽满更没叫过这个了。",
+    )
+    assert reply_evidence.record_part("111", "quoted", 0, "你刚提到了「松塔哥」。")
+    assert reply_evidence.record_part("111", "substring", 0, "松塔哥哥，晚安。")
+
+    question = "你以前不是叫我松塔哥吗"
+    assert memory_recall.needs_recall(question)
+    assert memory_recall.is_address_question(question)
+    context = memory_recall.build_recall_context(store, "111", question)
+    assert prior_reply in context and "旧日志线索，发送未确认" in context
+    assert "QQ 已确认发送" not in context
+    assert all(other not in context for other in ("没叫过", "刚提到", "松塔哥哥", "群里见", "另一个会话"))
+
+
+def test_named_historical_address_distinguishes_direct_use_from_a_quote(tmp_path):
+    store = _store(tmp_path)
+    assert reply_evidence.record_part("111", "quoted", 0, "「小岚」是你刚说的那个称呼。")
+    assert reply_evidence.record_part("111", "denial", 0, "我没喊过你小岚。")
+    question = "你之前是不是喊我「小岚」？"
+    assert memory_recall.needs_recall(question)
+    context = memory_recall.build_recall_context(store, "111", question)
+    assert "未找到可核验" in context and "QQ 已确认发送" not in context
+    assert "我没喊过" not in context and "刚说的" not in context
+
+    assert reply_evidence.record_part("111", "used", 0, "小岚，早安。")
+    context = memory_recall.build_recall_context(store, "111", question)
+    assert "小岚，早安" in context and "QQ 已确认发送" in context
+    assert "未找到可核验" not in context and "我没喊过" not in context
+
+
+def test_open_historical_address_uses_same_evidence_filter_when_name_is_known(tmp_path):
+    store = _store(tmp_path)
+    assert store.ingest("111", [{"kind": "fact", "key": "preferred_name", "value": "小岚",
+                                  "explicit": True, "confidence": 0.99}],
+                        source={"user_text": "以后叫我小岚。", "session_id": "first"})
+    chatlog.log_turn("111", False, "早呀", "小岚，早安。")
+    assert reply_evidence.record_part("111", "denial", 0, "小岚？灰泽满可没这么叫过。")
+    result = memory_recall.build_recall_context(store, "111", "你以前是怎么叫我的？")
+    assert "小岚，早安" in result and "旧日志线索，发送未确认" in result
+    assert "没这么叫过" not in result and "QQ 已确认发送" not in result
+
+
+def test_named_historical_address_does_not_confuse_instructions_or_override_qq_refs(tmp_path):
+    store = _store(tmp_path)
+    assert not memory_recall.needs_recall("你以前不是叫我写作业吗")
+    assert not memory_recall.is_address_question("你以前不是叫我喊你姐姐吗")
+    assert not memory_recall.is_address_question("你以前不是叫我写作业吗")
+    assert reply_evidence.record_part("111", "resolved", 0, "被引用的原话。", message_id="1212")
+    chatlog.log_turn("111", False, "早呀", "小岚，早安。")
+    result = memory_recall.build_recall_context(
+        store, "111", "你以前不是叫我小岚吗？", reference_ids=["1212"],
+    )
+    assert "被引用的原话" in result and "小岚，早安" not in result
+
+
 def test_alias_identity_uses_only_matching_private_address_evidence(tmp_path):
     store = _store(tmp_path)
     user_text, reply = "我可以叫你宝宝吗？", "在这里叫我宝宝可以。"

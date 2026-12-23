@@ -13,10 +13,12 @@ from __future__ import annotations
 import hashlib
 import json
 
-from . import addressing, daily_memory, injection as inj
+from . import addressing, daily_memory, injection as inj, memory_grounding
+from . import memory_lifecycle as lifecycle
 import os
 import re
 import threading
+from weakref import WeakSet
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -41,7 +43,7 @@ MAX_SESSION_ID_CHARS = 96
 MAX_PREFERENCE_ITEMS = 6
 PREFERENCE_BUDGET_CHARS = 360
 COMMITMENT_BUDGET_CHARS = 220
-# 时效性近况（fact）的期限档位 → 天数；"none" 不过期（长期事实/明确无期限）。
+# 承诺原有的期限档位。用户近况单独通过 lifecycle 处理。
 _VALID_FOR_DAYS = {"3d": 3, "14d": 14, "90d": 90}
 # 承诺的默认寿命（2026-10-18 用户定：加 TTL）。
 # 为什么必须过期：承诺没有"完成"信号，旧代码里 active 永久有效——实测 27 条里
@@ -58,7 +60,7 @@ _STANDING_COMMITMENT_RE = re.compile(r"以后|天天|每天|每次|一直|长期
 _ALWAYS_ON_FACT_KEYS = {
     "preferred_name", "name", "nickname", "nickname_called", "address_terms",
     "real_name", "online_name", "online_id", "location", "city",
-    "timezone", "identity", "occupation", "background",
+    "timezone", "identity", "occupation", "background", "student_status", "hometown", "school_location",
 }
 # 上面那批里**天然只有一个值**的（名字/地点/时区/职业）——同一 key 的新值必须顶掉旧的。
 # ⚠️ 不能直接用 `_ALWAYS_ON_FACT_KEYS` 当顶替名单：`identity` / `background` 会有多条
@@ -86,7 +88,10 @@ _NAME_HINT_PREFIX = re.compile(r"^(?:嗯+|哦+|对了|其实|好吧|那)\s*")
 _NAME_SUFFIX = re.compile(r"\s*(?:就好|就行|即可|就可以(?:了)?|好了|就对了|也行|可以)?(?:吧|啦|啊|呢|嘛|吗|呀)?$")
 _GENERIC_ADDRESS = r"(?:我的?)?(?:名字|昵称|外号)"
 _ADDRESS_CUE = r"(?:叫叫|叫|喊喊|喊|称呼)"
-_ADDRESS_MODIFIER = r"(?:以后|今后|平时|平常|这回|这次|本场|你|请|希望你|想让你|能不能|能|可不可以|可以|会不会|要|就|直接|偶尔|常常|经常|多多|多|少|不用|不要|别|只)"
+_ADDRESS_MODIFIER = (
+    r"以后|今后|平时|平常|这回|这次|本场|你|请|希望你|想让你|能不能|能|可不可以|可以|会不会|"
+    r"(?:还)?愿不愿意|要|就|直接|偶尔|常常|经常|多多|多|少|不用|不要|别|只"
+)
 _USER_ADDRESS_CLAUSE = re.compile(
     rf"^(?:我)?(?:{_ADDRESS_MODIFIER})*{_ADDRESS_CUE}我(?:为)?\s*(?P<term>[^。！？!?]+)"
 )
@@ -158,8 +163,7 @@ _REQUEST_TARGETS = {"address", "affection", "initiative", "tone", "general"}
 _REQUEST_SCOPES = {"standing", "session"}
 REQUEST_SESSION_TTL_HOURS = 3
 # 每个维度都是"枚举值 → 行为句"，不存印象标签（黄金律第 2 条）。
-# 8 个维度：低落时怎么接 / 玩笑尺度 / 拒绝方式 / 主动关心阈值（原有 4 个）
-#         + 称呼偏好 / 回复长度 / 话题雷区 / 她怎么自称（2026-10-10 扩到 8 个）。
+# 七个枚举维度。self_reference 存具体名字，和 ritual 一样单独验证、渲染。
 _PREFERENCE_VALUES = {
     "support_style": {"comfort", "problem_solving", "balanced"},
     "banter_tolerance": {"low", "light", "high"},
@@ -236,7 +240,14 @@ MEMORY_V2_EXTRACT_PROMPT = """你是灰泽满私聊机器人的记忆候选提�
 【唯一的准入标准】
 把这条信息抽出来，**会不会改变灰泽满下一次回复**？不会的，一律不记。
 
-只允许三种 kind（**情绪不在长期记忆里**——它住在会话记忆，跟话题一起 3 小时消散）：
+先分清本轮谁说了什么，再决定能否记。已有清单只供去重和定位撤回，灰泽满的猜测、追问和附和不能作用户证据。
+梦境、条件、假设、引用、玩笑和反问中的内容不能当作现实，适用于 fact、daily 和 events。
+一条候选只写一件有原文依据的事。真实安排和梦境或他人经历并列出现时，只写明确的本人安排，勿拼入其余内容。
+“梦到飞机晚点”不代表用户要出行。“明天确实搬家，梦见丢了钥匙”只收搬家。
+她猜用户在加班，用户说“你在说什么”，不记加班，也不推断长期语气偏好。
+“只是梦，现实中没有这件事”若能唯一对应旧事实，撤回旧记录。勿把否定改写成另一个正面事实。
+
+以下为各类记忆（情绪归会话记忆）：
 1. fact：关于**用户本人**的、会影响回应的稳定事实——称呼/昵称、地域时区、身份（学生/社畜）、
    正在经历的大事（搬家/考试/生病）、明确喜好（"月饼一般，芒果味的可以"）。
    **必须是关于"用户本人"的**；讲灰泽满/机器人自己的内容一律不算 fact。
@@ -283,7 +294,7 @@ MEMORY_V2_EXTRACT_PROMPT = """你是灰泽满私聊机器人的记忆候选提�
        对应 `her_nickname`。
        她的名字和变体（灰泽满、小满、满姐、灰宝、Hazel，以及“区泽满”这类谐音）**绝不能**
        写进 `address_terms` / `preferred_name` / `real_name` / `online_name`。
-   · `preferred_name` / `address_terms` 的 value **只写名字本身**（如“纸鸢”“学长、机长”），
+   · `preferred_name` / `address_terms` 的 value **只写名字本身**（如“松塔哥”“学长、机长”），
      **不要写成“用户希望被称呼为X”这种整句**——那个句子会被当成名字注入，又长又怪。
      ⚠️ 只有用户**明确要求灰泽满这样称呼他**才记；"我是绿冻/暖冻"是粉丝身份，不是名字；
      "云子""云玩家"是网络用语（说他不懂/很云），不是名字；
@@ -305,7 +316,7 @@ MEMORY_V2_EXTRACT_PROMPT = """你是灰泽满私聊机器人的记忆候选提�
      **当前状态**（在准备考试 / 在搬家）用 current（**同一 key 的新值会顶掉旧的**）。
    · valid_for：**只有"时效性近况"**（在准备考试 / 这周军训 / 最近感冒）才填其大概期限，
      从用户话里的时间词读（"这几天"→3d、"最近/这一阵"→14d、"这学期"→90d）；
-     没有明确期限、或不是近况，一律 "none"。
+     明确天数用 1d 到 365d。单次安排保留原话里的日期，临时状态缺期限用 14d，稳定资料用 none。
    · explicit：用户在话里**明说**了才填 true；只是从语气/表现里猜出来的填 false。
      **false 的 fact 会被代码拦掉**——所以"猜的"等于这条别写。
    一次性状态不提取。
@@ -317,6 +328,9 @@ MEMORY_V2_EXTRACT_PROMPT = """你是灰泽满私聊机器人的记忆候选提�
    address_style=nickname|plain|casual                **他希望灰泽满怎么称呼他自己**
    reply_length=short|medium|long                     回复长度偏好
    topic_preference=engage|avoid                      话题偏好与雷区
+   self_reference=她自称时用的名字                    只记用户明确要求她在这段私聊长期这样自称或重申约定。
+     不是用户叫她的昵称，也不是她叫用户的名字。只限已有第三人称别名，临时模仿、引用和问句不记。
+     用户明确取消时 retract 原名字。不要把自称重复写成 fact、request 或 commitment。
    ritual_<场景>=自由文本                              **固定场景的长期仪式**（见下）
    · **ritual（固定仪式）**：用户在某个固定场景规定灰泽满以后都这样说/做——晚安、早安、
      出门、上线。key 用 `ritual_<场景>`（如 `ritual_goodnight`，每个场景一个槽，
@@ -329,8 +343,8 @@ MEMORY_V2_EXTRACT_PROMPT = """你是灰泽满私聊机器人的记忆候选提�
      不要缩水（新 value 必须包含旧值里的具体内容）；只是催一句、没提内容 → 不更新。
      反复明确索要同一种固定仪式时，不要只把它当作寒暄。
    用户明确说喜欢/不喜欢时 explicit=true；仅从互动表现推断时 explicit=false。
-   ⚠️ **用户嫌她"阴阳怪气／挤兑人／说话冲／不好好讲话"，要她改语气 → `banter_tolerance=low`。**
-      明确提出的语气边界应独立记录，不要只归到称呼方式。
+   用户明确要求减少调侃、挤兑、阴阳怪气时才用 banter_tolerance=low。抱怨答非所问或直播内容不算。
+      明确的相处要求应独立记录。
 3. commitment：灰泽满本轮明确答应用户、需要以后兑现的事。承诺只从灰泽满回复中提取，
    reply_quote 逐字复制她实际回复中明确答应或撤回的那句话，保留原标点。玩笑、复述、
    未说完的前缀、回顾先前的承诺、用户的提醒请求本身都既不是新承诺也不是撤回。
@@ -394,8 +408,7 @@ MEMORY_V2_EXTRACT_PROMPT = """你是灰泽满私聊机器人的记忆候选提�
 - **单个称呼不是在报名字**：用户单独发一个称呼（"云子""宝宝""满神""小满"），
   通常是在叫灰泽满或粉丝群体，不是他的自称——**不要据此填 preferred_name**。
   只有他明确说"叫我X""我是X"，才记 preferred_name。
-  （实测踩坑 2026-10-19：用户只发了一句"云子"，被存成 preferred_name=云子，
-  之后她一直拿"云子"称呼这个用户。）
+  示例：只发送某个名字不代表他在介绍自己。
 - 只出现一次、不会影响下次回应的状态（"他刚打了个哈欠""他刚发了个表情"）。
 - 已能从别处拿到的：时间/星期/农历、天气、直播场次状态——那是感知模块的活。
 - 用户自己的计划/打算——那是用户的事，不是她的承诺。
@@ -412,6 +425,8 @@ MEMORY_V2_EXTRACT_PROMPT = """你是灰泽满私聊机器人的记忆候选提�
 temporal_scope 必须是 past/current/future/timeless：用户过去经历用 past，当前仍成立用 current，
 无时间属性的稳定偏好用 timeless，承诺或尚未发生的计划用 future。
 纠正铁律：用户明确否定或纠正旧信息时 action=retract；其他新增/确认使用 action=upsert。
+撤回 fact 时从已有记忆中选中被否定的那一条，target_id 复制该条方括号内的编号，key 和 value 沿用原文。
+只根据用户本人明确的纠正撤回。不要把否认改写为新事实或事件；同一话题有多条且无法区分时不要猜。
 不确定就不提取。不要为了显得有记忆而凑内容。
 
 只输出严格 JSON：
@@ -422,8 +437,9 @@ temporal_scope 必须是 past/current/future/timeless：用户过去经历用 pa
       "key": "小写英文键；fact 要具体到事，别用通用键；request 固定 request_<target>",
       "value": "简洁、保留限定词的中文内容",
       "action": "upsert|retract",
+      "target_id": "仅撤回已有 fact 时填写对应编号",
       "temporal_scope": "past|current|future|timeless",
-      "valid_for": "none|3d|14d|90d（仅时效性近况填，其余 none）",
+      "valid_for": "none 或 1d 到 365d（如 7d，仅时效性近况填）",
       "explicit": true,
       "confidence": 0.0,
       "actor": "assistant",
@@ -507,6 +523,7 @@ _GREETING_RE = re.compile(
     r"好|嗯|哦|行|ok|？|\?|。|\.|\.\.\.|…)$", re.I)
 _RITUAL_RE = re.compile(r"(每天|以后|都要|每次|固定|仪式|说好|答应|记得|叫我|称呼|睡前|起床)")
 _EXTRACT_MARKERS = re.compile(
+    r"(?:记错|搞错|弄错|说错|没说|没提|从没|从未|撤回|更正|纠正|忘掉|删掉|别再记)|"
     r"(我叫|我是|叫我|叫你|喊你|管你叫|称呼|名字|喜欢|讨厌|希望|不要|别|以后|每天|每次|固定|仪式|说好|答应|记得|"
     r"摸摸|亲亲|抱抱|陪|哄|温柔|亲昵|害怕|不舒服|感冒|生病|病|疼|累|失眠|睡不着|"
     r"分手|在一起|恋爱|结婚|离婚|吵架|和好|喜欢的人|讨厌的人|"
@@ -526,8 +543,9 @@ def worth_extracting(text: str) -> bool:
     - ≤12 字且没有任何事实/事件/偏好线索
     长消息一律放行——宁可多花一次，不丢事实。
     """
-    t = (text or "").strip()
-    if not t or t.startswith("[表情") or t.startswith("[图片"):
+    from .qq_faces import QQ_FACE_TOKEN
+    t = QQ_FACE_TOKEN.sub("", text or "").strip()
+    if not t or t.startswith("[图片"):
         return False
     from .reply_style import is_emotion_only_query
     from .daily_memory import _EVENT_MARKERS
@@ -636,12 +654,21 @@ def _response_text(response: Any) -> str:
     return ""
 
 
-def _extraction_summary(store: "ShadowMemoryStore", user_id: str) -> str:
+def _extraction_summary(store: "ShadowMemoryStore", user_id: str, user_text: str = "",
+                        *, now: datetime | None = None) -> str:
+    now = now or datetime.now()
     memories = store.snapshot(user_id).get("memories", [])
+    # 纠正对象优先，避免大档案里最相关的事实被尾部预算截掉。
+    if user_text and _CORRECTION_CUE.search(user_text):
+        memories.sort(key=lambda m: _fact_relevance(user_text, m) if m.get("kind") == "fact" else 0,
+                      reverse=True)
     visible = [
-        f"{m.get('kind')}/{m.get('key')}={m.get('value')}({m.get('status')})"
+        (f"[{m['id']}]" if m.get("kind") == "fact" and m.get("id") else "")
+        + f"{m.get('kind')}/{m.get('key')}={lifecycle.display(m)}"
+        + ("(过去)" if m.get("temporal_scope") == "past" else f"({m.get('status')})")
         for m in memories
         if m.get("status") not in {"superseded", "expired"} and _identity_record_supported(m)
+        and (m.get("kind") != "fact" or (not m.get("retracted") and store._memory_is_active(m, now)))
     ]
     return "；".join(visible)[:1200] or "（无）"
 
@@ -677,23 +704,52 @@ async def extract_and_ingest(
         source["authored_text"] = authored_text
     if preference_observed_at is not None:
         source["preference_observed_at"] = preference_observed_at.isoformat()
-    observed_nicknames = store.nickname_observations(
-        user_id, user_text if authored_text is None else authored_text, assistant_text, now=observed_at)
-    if client is None:
+    authored = user_text if authored_text is None else authored_text
+    observed_nicknames = store.nickname_observations(user_id, authored, assistant_text, now=observed_at)
+    change = addressing.self_reference_change(authored, _HER_NAME_TOKENS)
+    current = addressing.denied_current_topics(authored)
+    topics = addressing.denied_topics(authored) | current
+    observed = _preference_time(preference_observed_at or observed_at)
+    pending = memory_grounding.PendingObservation(user_id, observed)
+    store._pending.add(pending)
+    # 不等慢速提取完成再切换自称。保存沿用明确偏好的时间顺序与证据去重。
+    accepted = []
+    matched = False
+    if topics:
+        # Do not wait for extraction or verification before applying an unambiguous correction.
+        from . import event_memory
+        for earlier in store._pending:
+            if earlier.user_id == user_id and earlier.observed < observed:
+                earlier.denied.update(topics)
+        matched = bool(_denied_facts(store._active_memories(user_id, now=observed_at), topics, current))
+        store.ingest(user_id, [], source=source, now=observed_at)
+        daily_memory.retract(user_id, topics, observed)
+        event_memory.retract(user_id, topics, observed)
+    if change:
+        preference = dict(kind="interaction_preference", key="self_reference", action=change[0],
+                          value=change[1], explicit=True, confidence=1.0)
+        accepted = store.ingest(user_id, [preference], source=source, now=observed_at)
+
+    def local_only():
         if not observed_nicknames:
-            return []
-        return store.ingest(user_id, observed_nicknames, source=source, now=observed_at)
+            return accepted
+        return accepted + store.ingest(user_id, observed_nicknames, source=source, now=observed_at)
+
+    if client is None:
+        return local_only()
+    if matched and len(authored.strip().splitlines()) == 1 and not reminder_hint:
+        return local_only()
     from . import event_memory, memory_recall
     prompt = build_extraction_prompt(
-        user_text=user_text,
+        user_text=addressing.author_text(authored),
         assistant_text=assistant_text,
-        current_summary=_extraction_summary(store, user_id),
-        current_events=event_memory.recent_summary(user_id),
+        current_summary=_extraction_summary(store, user_id, authored, now=observed),
+        current_events=event_memory.recent_summary(user_id, now=observed),
         session_id=session_id,
-        observed_at=observed_at,
+        observed_at=observed,
         reminder_hint=reminder_hint,
     )
-    prompt += terms_hint_block(user_text, max_terms=2, max_chars=200)
+    prompt += terms_hint_block(authored, max_terms=2, max_chars=200)
     try:
         response = await client.chat.completions.create(
             model=model,
@@ -703,43 +759,62 @@ async def extract_and_ingest(
             **THINKING_DISABLED,
         )
     except Exception:
-        if not observed_nicknames:
-            return []
-        return store.ingest(user_id, observed_nicknames, source=source, now=observed_at)
+        return local_only()
     # 提取是**第二大 token 消费者**（全量重建约 4000 次调用），也不该是隐形的。
     from .config import log_cache_usage
 
     log_cache_usage(response, "记忆提取")
     payload = parse_extraction_payload(_response_text(response))
+    # Delivered commitments have their own quote validation. A slow user-fact check
+    # must not hold up a reminder or revive a commitment from a historical question.
+    commitments = [item for item in payload["items"] if isinstance(item, dict) and item.get("kind") == "commitment"]
+    if commitments:
+        payload["items"] = [item for item in payload["items"] if item not in commitments]
+        if change:
+            commitments = [c for c in commitments if not re.search(
+                r"自称|(?:喊|叫|称呼)自己", str(c.get("value") or ""))]
+        if commitments and not memory_recall.is_commitment_question(user_text):
+            accepted += store.ingest(user_id, commitments, source=source, now=observed_at)
+    payload, rejected = await memory_grounding.verify_payload(
+        payload, client=client, model=model, authored=authored, reply=assistant_text,
+        observed_at=observed, pending=pending)
+    for (kind, reason), count in rejected.items():
+        store._audit({"t": observed_at.isoformat(), "user_id": user_id, "decision": "rejected",
+                      "kind": kind, "count": count, "reason": reason})
     # 每日记忆搭同一次调用（2026-10-17）：判据同源、输入同一份，省一次 LLM。
     if daily_memory.enabled() and payload.get("daily"):
-        daily_memory.add_events(user_id, payload["daily"], now=observed_at)
+        daily_memory.add_events(user_id, payload["daily"], now=observed)
     # 事件走独立目录（2026-11-05）：和 V2 记忆同一次提取，但存成带日期/状态的事件卡。
     if payload.get("events"):
         event_memory.add_events(
             user_id, payload["events"],
             source=source,
-            now=observed_at,
+            now=observed,
         )
-        try:
-            await event_memory.refresh_vectors(user_id, zhipu_client)
-        except Exception:
-            pass
     # 有明确答复的本地记录先写；其它直接用法可由模型补充答复，
     # 再把遗漏的用法写进去。同轮同称呼由常规的证据去重合并。
     with_response = [item for item in observed_nicknames if item.get("nickname_response")]
     uses_only = [item for item in observed_nicknames if not item.get("nickname_response")]
     extracted, nickname_retractions = [], []
-    recalling_reminder = memory_recall.is_commitment_question(user_text)
     for item in payload["items"]:
-        if recalling_reminder and isinstance(item, dict) and item.get("kind") == "commitment":
-            continue
+        if change and isinstance(item, dict):
+            if item.get("key") == "self_reference":
+                continue  # 本人原话已经提供了名字和操作，不能由模型反向覆盖。
+            if item.get("kind") in {"commitment", "request", "fact"} and re.search(
+                    r"自称|(?:喊|叫|称呼)自己", str(item.get("value") or "")):
+                continue  # 同一个约定不能再以其它类型留下无法同步撤回的副本。
         if isinstance(item, dict) and item.get("key") == "her_nickname" and item.get("action") == "retract":
             nickname_retractions.append(item)
         else:
             extracted.append(item)
-    return store.ingest(user_id, [*with_response, *extracted, *uses_only, *nickname_retractions],
-                        source=source, now=observed_at)
+    items = [*with_response, *extracted, *uses_only, *nickname_retractions]
+    accepted += store.ingest(user_id, items, source=source, now=observed_at)
+    if payload.get("events"):
+        try:
+            await event_memory.refresh_vectors(user_id, zhipu_client)
+        except Exception:
+            pass
+    return accepted
 
 
 def _iso(value: Any) -> datetime | None:
@@ -890,10 +965,8 @@ def _fact_expires_at(item: dict, now: datetime) -> str | None:
     """时效性近况（fact）的过期时刻；长期事实 / 偏好 / 承诺不过期 → None。"""
     if item.get("kind") != "fact":
         return None
-    days = _VALID_FOR_DAYS.get(str(item.get("valid_for") or ""))
-    if not days:
-        return None
-    return (now + timedelta(days=days)).isoformat()
+    end = lifecycle.deadline(item, now=now)
+    return end.isoformat() if end else None
 
 
 def _commitment_ttl_hours(value: str) -> int:
@@ -998,7 +1071,7 @@ _HISTORY_FACT_TERMS = {
     "nickname_called": ("叫我", "称呼我", "喊我"),
     "her_nickname": ("叫你", "称呼你", "喊你"),
     "location": ("住哪", "住在哪里", "住在哪", "居住地", "城市", "地点", "搬家"),
-    "city": ("城市", "住哪", "住在哪", "居住地"),
+    "city": ("住哪", "住在哪里", "住在哪", "居住地", "城市", "地点"),
     "timezone": ("时区", "时差"),
     "occupation": ("职业", "工作", "做哪行"),
 }
@@ -1406,50 +1479,45 @@ def _ritual_matches(memory: dict, query: str) -> bool:
     return any(c in q for c in cues)
 
 
-# ---- 用户档案分类（2026-11-18） ----
-# 目的：把「稳定档案」和「今天/今晚的一次性状态」分开。前者每轮都在场是合理的；
-# 后者每轮都在场会让她把几天前的晚饭当成现在，必须只进「近况」或直接不注。
-_EPHEMERAL_KEY_RE = re.compile(
-    r"(^|_)(today|tonight|tomorrow|yesterday|this_week|this_month|recent|status"
-    r"|current_situation)(_|$)|_(?:20\d{2})_\d{2}_\d{2}($|_)")
-_EPHEMERAL_VALUE_RE = re.compile(
-    r"(今天|今晚|昨天|前天|明天|这周|本周|最近|刚才|刚刚|现在).{0,24}(了|要|得|去|在|没|有)")
-_PAST_VALUE_RE = re.compile(r"(小时候|高中|高三|高考|以前|过去|曾经|那年|当时|上次)")
+# 档案只决定展示栏目。期限与“近况”使用同一份判定。
+_PAST_VALUE_RE = re.compile(r"小时候|以前|曾经|那年|当时|上次")
+_BOUNDARY_PREFIXES = ("dislike_", "boundary_", "reject_", "taboo_")
+
+
+def _pinned(memory: dict) -> bool:
+    return (memory.get("temporal_scope") != "past"
+            and (memory.get("key") in _ALWAYS_ON_FACT_KEYS
+                 or str(memory.get("key") or "").startswith(_BOUNDARY_PREFIXES))
+            and lifecycle.deadline(memory) is None)
+
+
+def _on_topic(m: dict, authored: str, query: str, recent: set[str], now: datetime) -> bool:
+    if (m.get("temporal_scope") == "past" and re.search("以前|曾经|过去|当时|之前", authored)
+            and any(term in authored for term in _HISTORY_FACT_TERMS.get(m.get("key"), ()))):
+        return True
+    return _pinned(m) or lifecycle.related(m, authored, query, recent, now)
 
 
 def _fact_section(memory: dict) -> str:
-    """一条 fact 属于档案的哪一栏；返回「近况/过去」时仍会再判断一次时效。"""
+    """只对本轮可见的事实分栏。"""
     key = str(memory.get("key") or "")
     value = str(memory.get("value") or "")
-    scope = str(memory.get("temporal_scope") or "")
-    if key.startswith("relationship_"):
-        return "关系"
+    if key.startswith("past_event") or (key.startswith("health_") and "好了" in value):
+        return "过去"
+    if lifecycle.deadline(memory) is not None:
+        return "近况"
     if key.startswith(("family_", "pet_")):
         return "家人"
     if key.startswith("health_"):
-        if scope == "past" or "已经好了" in value or "好了" in value:
-            return "过去"
-        if _EPHEMERAL_KEY_RE.search(key) or _EPHEMERAL_VALUE_RE.search(value):
-            return "近况"
         return "健康"
-    if key.startswith(("interest_", "favorite_")):
-        return "兴趣"
-    if key.startswith(("dislike_", "boundary_", "reject_", "taboo_")):
+    if key.startswith(_BOUNDARY_PREFIXES):
         return "雷区"
     if key.startswith("concern_"):
         return "愿望"
     if key.startswith("shared_"):
         return "共同经历"
-    if key.startswith("habit_"):
-        return "习惯"
-    if _EPHEMERAL_KEY_RE.search(key) or (scope == "current" and _EPHEMERAL_VALUE_RE.search(value)):
-        return "近况"
-    if scope == "past" or key.startswith("past_event") or _PAST_VALUE_RE.search(value):
+    if _PAST_VALUE_RE.search(value):
         return "过去"
-    if key.startswith(("work", "study", "class", "course", "school", "student")) \
-            or key in {"roommate_relationship", "dining_alone", "personality_fast_thinking",
-                       "evening_study_hall", "emotional_state_calmed"}:
-        return "生活"
     return "生活"
 
 
@@ -1611,6 +1679,9 @@ def _partner_fact_supported(key: str, value: str, excerpt: str) -> bool:
 
 def _identity_grounding_rejection(kind: str, key: str, value: str, source: dict | None) -> str:
     excerpt = _source_user_excerpt(source)
+    if kind == "interaction_preference" and key == "self_reference":
+        if addressing.self_reference_change(excerpt, _HER_NAME_TOKENS) != ("upsert", value):
+            return "self_reference_requires_user_direction"
     if kind == "fact" and key in _NAME_KEYS:
         return _name_fact_rejection(key, value, source)
     if kind == "fact" and key == "her_nickname" and not (
@@ -1635,6 +1706,72 @@ def _identity_record_supported(memory: dict) -> bool:
     )
 
 
+def _self_reference(active: list[dict], authored: str) -> str:
+    current = next((m["value"] for m in active if m.get("kind") == "interaction_preference"
+                    and m.get("key") == "self_reference" and m.get("explicit")), "")
+    change = addressing.self_reference_change(authored, _HER_NAME_TOKENS)
+    if not change:
+        return current
+    action, name = change
+    if action == "upsert":
+        return name
+    return "" if name == current else current
+
+
+def _denied_facts(memories: list[dict], topics: set[str], current: set[str]) -> list[dict]:
+    """Only a unique literal subject can identify a fact without a model selection."""
+    targets = []
+    for topic in topics:
+        if topic in _GENERIC_QUERY_TERMS or topic in {"什么事", "这个事", "这件事", "那件事"}:
+            continue
+        matches = [m for m in memories if m.get("kind") == "fact"
+                   and (topic not in current or (m.get("temporal_scope") == "current"
+                        and memory_grounding.current_target(topic, m.get("value", ""))))
+                   and m.get("key") not in _NAME_KEYS and m.get("key") != "her_nickname"
+                   and topic in str(m.get("value") or "")]
+        if len(matches) == 1 and matches[0] not in targets:
+            targets.append(matches[0])
+    return targets
+
+
+_CORRECTION_CUE = re.compile(
+    r"没|从未|不曾|记错|搞错|弄错|说错|不对|有误|不是|并不|不再|记反|纠正|更正|改成|"
+    r"撤回|作废|忘掉|忘了|别记|别再记|不要记|删除|删掉"
+)
+
+
+def _fact_text(value: str) -> str:
+    """An optional trailing source gloss is not part of the asserted fact."""
+    return re.sub(r"\s*[（(][^()（）]*[）)]$", "", value.strip().rstrip("。")).strip()
+
+
+def _resolve_fact_retraction(raw: dict, active: list[dict], authored: str) -> dict | None:
+    """Resolve within this user's active key. Never fall back to a key-wide deletion."""
+    key = raw.get("key")
+    candidates = [m for m in active if m.get("kind") == "fact" and m.get("key") == key]
+    value = str(raw.get("value") or "").strip()
+    target = raw.get("target_id")
+    if not authored or not candidates or not isinstance(key, str):
+        return None
+    if key in _NAME_KEYS or key == "her_nickname":
+        candidates = [m for m in candidates if m.get("value") == value]
+    elif (not _CORRECTION_CUE.search(authored) or re.search(r"[吗么？?][。！!]*$", authored)
+          or re.match(r"^(?:他|她|别人|朋友|同学|同事)(?:说|没|从未)", authored)):
+        return None
+    elif not target:
+        exact = [m for m in candidates if m.get("value") == value]
+        candidates = exact or [m for m in candidates if value and _fact_text(m["value"]) == _fact_text(value)]
+    if target:
+        candidates = [m for m in candidates if m.get("id") == target]
+    if len(candidates) != 1:
+        return None
+    original = candidates[0]["value"]
+    if target and value != original and not (_ngrams(authored) & _ngrams(original)):
+        # A paraphrase must have support in the user's words as well as the selected ID.
+        return None
+    return {**raw, "value": original}
+
+
 class ShadowMemoryStore:
     """Validate, consolidate, and inspect Memory V2 shadow state.
 
@@ -1652,6 +1789,7 @@ class ShadowMemoryStore:
         self.audit_file = Path(audit_file)
         self.context_budget_chars = max(100, int(context_budget_chars))
         self._lock = threading.Lock()
+        self._pending: WeakSet[memory_grounding.PendingObservation] = WeakSet()
 
     def _empty_state(self) -> dict:
         return {"schema_version": SCHEMA_VERSION, "users": {}}
@@ -1767,9 +1905,10 @@ class ShadowMemoryStore:
             if request_scope not in _REQUEST_SCOPES:
                 return None, "invalid_request_scope"
 
-        # 时效性近况的期限档位（只有 fact 用；其余一律 none）。
         valid_for = _bounded_text(item.get("valid_for"), 8).lower()
-        if valid_for not in _VALID_FOR_DAYS:
+        if kind == "fact":
+            valid_for = lifecycle.normalize_ttl(item.get("valid_for"))
+        elif valid_for not in _VALID_FOR_DAYS:
             valid_for = "none"
 
         role = "assistant" if kind == "commitment" else "user"
@@ -1779,6 +1918,12 @@ class ShadowMemoryStore:
 
         if kind == "fact" and not explicit:
             return None, "inferred_fact_blocked"
+        if role == "user" and action != "retract" and "evidence_quote" in item:
+            quote = item["evidence_quote"]
+            original = source.get("authored_text", source.get("user_text"))
+            if not isinstance(quote, str) or not quote or not isinstance(original, str) or quote not in original:
+                return None, "invalid_evidence_quote"
+            normalized_source["evidence_quote"] = _redact_sensitive_excerpt(_bounded_text(quote, MAX_SOURCE_CHARS))
         if kind == "request" and not explicit:
             return None, "explicit_request_required"
         if action != "retract":
@@ -1795,13 +1940,18 @@ class ShadowMemoryStore:
             # 曾经用过的称呼是历史依据，同一个人换另一个称呼也能并存。
             temporal_scope = "past"
             valid_for = "none"
-        if kind == "interaction_preference":
-            if action == "retract" and not explicit:
-                return None, "explicit_preference_retraction_required"
+        if kind in {"interaction_preference", "fact"}:
             preference_observed_at = _iso(source.get("preference_observed_at"))
             if preference_observed_at is not None:
                 normalized_source["observed_at"] = preference_observed_at.isoformat()
-            if key not in _PREFERENCE_VALUES and not _is_ritual_key(key):
+        if kind == "interaction_preference":
+            if action == "retract" and not explicit:
+                return None, "explicit_preference_retraction_required"
+            if key == "self_reference":
+                if not explicit or (action == "retract" and addressing.self_reference_change(
+                        _source_user_excerpt(normalized_source), _HER_NAME_TOKENS) != (action, value)):
+                    return None, "self_reference_requires_user_direction"
+            elif key not in _PREFERENCE_VALUES and not _is_ritual_key(key):
                 return None, "invalid_preference_dimension"
             if key in _PREFERENCE_VALUES and value not in _PREFERENCE_VALUES[key]:
                 return None, "invalid_preference_dimension"
@@ -1885,14 +2035,43 @@ class ShadowMemoryStore:
         accepted: list[dict] = []
         with self._lock:
             state = self._load()
-            if not items and user_id in state["users"]:
+            if not isinstance(source, dict):
+                return []
+            authored = addressing.author_text(str(source.get("authored_text", source.get("user_text")) or ""))
+            current = addressing.denied_current_topics(authored)
+            topics = addressing.denied_topics(authored) | current
+            if not items and not topics and user_id in state["users"]:
                 # 这轮什么都没提取到：往下走只会改一个没人读的 updated_at，
                 # 却要把**全体用户**的状态文件整份重写一遍——跳过。新用户第一次照旧建档。
                 return []
             user = state["users"].setdefault(user_id, {"memories": [], "updated_at": now.isoformat()})
             memories = user.setdefault("memories", [])
 
-            for raw_item in items[:20]:
+            # Resolve against a snapshot before processing replacements in this batch.
+            observed = _preference_time(source.get("preference_observed_at") or source.get("observed_at") or now)
+            active = [m for m in memories if m.get("kind") == "fact" and self._memory_is_active(m, now)
+                      and _preference_observed_at(m) <= observed]
+            denied = _denied_facts(active, topics, current)
+            direct_topics = {t for t in topics if any(t in str(m.get("value")) for m in active)}
+            if not items and topics and not denied:
+                return []
+            local_retractions = [dict(kind="fact", key=m["key"], value=m["value"], target_id=m["id"],
+                                      action="retract", explicit=True, confidence=1.0) for m in denied]
+            for index, raw_item in enumerate(local_retractions + items[:20]):
+                if isinstance(raw_item, dict) and raw_item.get("kind") == "fact":
+                    if raw_item.get("action") == "retract":
+                        if index >= len(local_retractions) and direct_topics:
+                            # 本轮直接否认仅由唯一匹配执行，模型不能再挑同话题的另一条。
+                            continue
+                        resolved = _resolve_fact_retraction(raw_item, active, authored)
+                        if resolved is None:
+                            self._audit({"t": now.isoformat(), "user_id": user_id, "decision": "ignored",
+                                         "reason": "unresolved_fact_retraction", "kind": "fact",
+                                         "key": _redact_sensitive_excerpt(_bounded_text(raw_item.get("key"), 48))})
+                            continue
+                        raw_item = resolved
+                    elif topics and any(t in str(raw_item.get("value") or "") for t in topics):
+                        continue  # The denial itself must not re-create the fact.
                 item, reason = self._normalize_item(raw_item, source, now)
                 if item is None:
                     self._audit({
@@ -1909,6 +2088,12 @@ class ShadowMemoryStore:
                 retracted_at = ""
                 withdrawn_before_write = False
                 existing = next((m for m in memories if m.get("id") == memory_id), None)
+                if (item["kind"] == "fact" and not is_retraction and existing
+                        and existing.get("status") == "superseded"
+                        and _preference_time(existing.get("invalidated_at")) >= observed):
+                    self._audit({"t": now.isoformat(), "user_id": user_id, "decision": "ignored",
+                                 "reason": "stale_fact_observation", "memory_id": memory_id})
+                    continue
                 if is_preference:
                     preference_slot = [memory for memory in memories
                                        if memory.get("kind") == item["kind"]
@@ -1946,12 +2131,15 @@ class ShadowMemoryStore:
                                 and memory.get("status") not in {"superseded", "expired"}
                                 and (not item["value"] or memory.get("value") == item["value"])):
                             memory["status"] = "superseded"
-                            memory["invalidated_at"] = invalidated_at
+                            if item["kind"] == "fact":
+                                memory["retracted"] = True
+                            memory["invalidated_at"] = (observed.isoformat() if item["kind"] == "fact"
+                                                        else invalidated_at)
                             changed = True
                     self._audit({
                         "t": now.isoformat(), "user_id": user_id,
                         "decision": "retracted" if changed else "ignored",
-                        "kind": item["kind"], "key": item["key"],
+                        "kind": item["kind"], "key": item["key"], "memory_id": memory_id,
                     })
                     continue
 
@@ -2040,9 +2228,13 @@ class ShadowMemoryStore:
                                   or _request_expires_at(item, now))
                     if expires_at:
                         existing["expires_at"] = expires_at   # 近况/承诺被再次提到 → 续期
+                    elif item["kind"] == "fact":
+                        existing.pop("expires_at", None)
                     if item["explicit"]:
                         existing["explicit"] = True
                         existing["status"] = "active" if item["kind"] == "commitment" else "confirmed"
+                        if item["kind"] == "fact":
+                            existing.pop("retracted", None)
                         if is_preference:
                             existing.pop("invalidated_at", None)
                     elif (is_preference and existing["status"] == "candidate"
@@ -2162,10 +2354,18 @@ class ShadowMemoryStore:
                 if (memory.get("kind") == "fact" and memory.get("key") in _NAME_KEYS)
                 or (memory.get("kind") == "request" and memory.get("key") == "request_address")]
 
+    def self_reference_for(self, user_id: str, authored_text: str = "", *,
+                           now: datetime | None = None) -> str:
+        """Return the private self-name, including a change made in this very turn."""
+        return _self_reference(self._active_memories(user_id, now=now), authored_text)
+
     @staticmethod
     def _memory_is_active(memory: dict, now: datetime) -> bool:
         if memory.get("status") not in {"confirmed", "active"}:
             return False
+        if memory.get("kind") == "fact":
+            expires = lifecycle.deadline(memory)
+            return not memory.get("retracted") and (expires is None or expires > lifecycle.local_time(now))
         expires = _iso(memory.get("expires_at"))
         if expires is None and memory.get("kind") == "commitment":
             # 旧数据按 created_at + TTL 兜底。
@@ -2213,6 +2413,7 @@ class ShadowMemoryStore:
             status = memory.get("status")
             source = memory.get("source")
             if (kind not in {"fact", "interaction_preference", "request"}
+                    or memory.get("retracted")
                     or status not in {"confirmed", "active", "superseded", "expired"}
                     or not isinstance(source, dict)
                     or not _identity_record_supported(memory)
@@ -2224,6 +2425,8 @@ class ShadowMemoryStore:
                 continue
             key = memory.get("key", "")
             label = inj.behavior_sentence(key, value) if kind == "interaction_preference" else ""
+            if kind == "interaction_preference" and key == "self_reference":
+                label = f"灰泽满在这段私聊中的自称是{value}"
             field_hit = kind == "fact" and any(term in topic for term in _HISTORY_FACT_TERMS.get(key, ()))
             score = max(_relevance(topic, {"key": key, "value": value}),
                         0.8 * _relevance(topic, {"value": excerpt}),
@@ -2322,7 +2525,8 @@ class ShadowMemoryStore:
                 return True
         return False
 
-    def _select_facts(self, active: list[dict], query: str) -> list[dict]:
+    def _select_facts(self, active: list[dict], query: str, *, authored: str | None = None,
+                      recent: set[str] | None = None, now: datetime | None = None) -> list[dict]:
         # `habit_*` 单独走 `_preference_lines` 的“固定习惯”段——别混进通用事实里被
         # 名字/地点挤掉，也别让“早上跑操”这种**个人习惯**看起来像全局设定。
         facts = [m for m in active
@@ -2330,14 +2534,9 @@ class ShadowMemoryStore:
                  and not str(m.get("key", "")).startswith("habit_")]
         facts.sort(key=lambda m: (m.get("key") not in _ALWAYS_ON_FACT_KEYS,
                                   -_fact_relevance(query, m)))
-        return [
-            m for m in facts
-            if (
-                (m.get("key") in _ALWAYS_ON_FACT_KEYS and m.get("temporal_scope") != "past")
-                or _fact_relevance(query, m) > 0
-                or (m.get("temporal_scope") == "past" and any(k in query for k in ("以前", "过去", "曾经")))
-            )
-        ][:4]
+        authored = query if authored is None else authored
+        now = now or datetime.now()
+        return [m for m in facts if _on_topic(m, authored, query, recent or set(), now)][:4]
 
     def _matching_habits(self, active: list[dict], query: str,
                          *, now: datetime | None = None, limit: int = 2) -> list[dict]:
@@ -2358,7 +2557,8 @@ class ShadowMemoryStore:
         negative = bool(_HABIT_EXCEPTION_RE.search(q))
         scored: list[tuple[float, str, dict]] = []
         for memory in active:
-            if memory.get("kind") != "fact" or not str(memory.get("key", "")).startswith("habit_"):
+            if (memory.get("kind") != "fact" or memory.get("temporal_scope") == "past"
+                    or not str(memory.get("key", "")).startswith("habit_")):
                 continue
             meta = _habit_meta(memory)
             if meta.get("cadence") == "once":
@@ -2399,13 +2599,15 @@ class ShadowMemoryStore:
     def _preference_lines(self, active: list[dict], query: str,
                           used_out: list | None = None,
                           now: datetime | None = None,
-                          include_facts: bool = True) -> list[str]:
+                          include_facts: bool = True, authored_text: str | None = None,
+                          recent_bot_text: str = "") -> list[str]:
         """靠前段：相处方式（行为句）+ 话题相关事实 + **当前时段的固定安排**。
 
         used_out：传入 list 时追加**实际选中注入**的记忆 id（条目级注入轨迹用）。
         预算截断的边界情况可能多记一条（它的前缀仍在提示词里），只做诊断、不做账。
         """
-        preferences = [m for m in active if m.get("kind") == "interaction_preference"]
+        preferences = [m for m in active if m.get("kind") == "interaction_preference"
+                       and m.get("key") != "self_reference"]
         lines: list[str] = []
         pref_lines: list[tuple[str, dict]] = []
         for memory in preferences[:MAX_PREFERENCE_ITEMS]:
@@ -2420,11 +2622,18 @@ class ShadowMemoryStore:
                 lines.append(text)
                 if used_out is not None and memory.get("id"):
                     used_out.append(str(memory["id"]))
-        facts = self._select_facts(active, query) if include_facts else []
+        now = now or datetime.now()
+        authored = addressing.author_text(query if authored_text is None else authored_text)
+        recent = lifecycle.topics(recent_bot_text)
+        current = addressing.denied_current_topics(authored)
+        denied = _denied_facts(active, addressing.denied_topics(authored) | current, current)
+        active = [m for m in active if m not in denied and not (
+            m.get("kind") == "fact" and memory_grounding.challenged(authored, m.get("value", "")))]
+        facts = self._select_facts(active, query, authored=authored, recent=recent, now=now) if include_facts else []
         selected_ids = set()
         if facts:
             rendered = "；".join(
-                f"{'过去事实/' if m.get('temporal_scope') == 'past' else ''}{m.get('key')}：{m.get('value')}"
+                f"{'过去事实/' if m.get('temporal_scope') == 'past' else ''}{m.get('key')}：{lifecycle.display(m)}"
                 for m in facts
             )
             lines.append(inj.T("profile", "fact", rendered=rendered))
@@ -2433,10 +2642,14 @@ class ShadowMemoryStore:
             selected_ids = {str(m.get("id")) for m in facts if m.get("id")}
         # `habit_*` 不在这里注：改由 `build_habit_hint` 放在用户消息前（只对拥有该记忆的用户），
         # 避免和尾部的时段提示重复，也避免把个人习惯混进通用事实。
-        # 当前时段的固定安排：和查询相关度无关。「你忘了吗」这类提醒句靠它接得住。
+        # 旧库里没有 habit 元数据的固定作息，只响应问候、提醒和直接话题。
         # 已经按查询/习惯段注入过的不重复（同一件事一轮只说一次）。
         time_facts = [m for m in self._time_facts(active, now=now)
-                      if str(m.get("id")) not in selected_ids
+                      if include_facts and str(m.get("id")) not in selected_ids
+                      and (_habit_greeting(authored, now) or "忘了" in authored
+                           or _fact_relevance(authored, m) > 0)
+                      and not lifecycle.topics(m.get("value", "")) & recent
+                      and lifecycle.deadline(m) is None
                       and not str(m.get("key", "")).startswith("habit_")]
         if time_facts:
             rendered = "；".join(f"{m.get('key')}：{m.get('value')}" for m in time_facts)
@@ -2503,10 +2716,35 @@ class ShadowMemoryStore:
     _CARD_ATTITUDE_KEYS = set(_PREFERENCE_VALUES)
 
     def build_state_card(self, user_id: str, *, now: datetime | None = None,
-                         query: str = "") -> str:
-        """稳定用户卡：身份保底，其余内容优先放本轮相关项，最多 900 字。"""
+                         query: str = "", authored_text: str | None = None,
+                         recent_bot_text: str = "") -> str:
+        """常驻身份和相处约束，其余按本轮话题准入。空查询只展示常驻部分。"""
         active = self._active_memories(user_id, now=now)
+        if authored_text is None:
+            authored_text = query
+        current = addressing.denied_current_topics(authored_text)
+        denied = _denied_facts(active, addressing.denied_topics(authored_text) | current, current)
+        authored = addressing.author_text(authored_text)
+        active = [m for m in active if m not in denied and not (
+            m.get("kind") == "fact" and memory_grounding.challenged(authored, m.get("value", "")))]
         now_dt = now or datetime.now()
+        recent = lifecycle.topics(recent_bot_text)
+
+        def visible(m: dict) -> bool:
+            if m.get("kind") != "fact":
+                return True
+            key = str(m.get("key") or "")
+            if key == "her_nickname":
+                return False  # 只由 nickname_hint 按称呼方向取证
+            return _on_topic(m, authored, query, recent, now_dt)
+
+        # 过去的城市、职业、关系等不能进入对应的当前栏，即使用户直接问到。
+        past, current_items = [], []
+        for m in active:
+            if visible(m):
+                is_past = m.get("kind") == "fact" and m.get("temporal_scope") == "past"
+                (past if is_past else current_items).append(m)
+        active = current_items
         lines: list[tuple[str, bool, float]] = []
 
         def _score(memory: dict) -> float:
@@ -2536,7 +2774,7 @@ class ShadowMemoryStore:
         def _join(items: list[dict], limit: int = 3, width: int = 70) -> str:
             out = []
             for m in _ranked(items)[:limit]:
-                value = str(m.get("value") or "").strip().rstrip("。；;")
+                value = lifecycle.display(m).strip().rstrip("。；;")
                 if value and value not in out:
                     out.append(value[:width])
             return "；".join(out)
@@ -2579,9 +2817,7 @@ class ShadowMemoryStore:
         if relation_text:
             _line("关系", relation_text, relation)
 
-        # 稳定档案的其余栏目（2026-11-18）：家人/健康/生活/习惯/雷区/过去/近况。
-        # 以前这些只在非 v3 的【相关用户事实】里按相关度取 1–4 条；v3 下它们没有出口，
-        # 抽取了也等于没记。这里按栏目注进去，并做**同值去重**（同一句话不在两栏出现）。
+        # 仅整理已通过时效与话题筛选的记录，不在各栏目另设期限。
         handled_keys = (
             self._CARD_REAL_NAME_KEYS | self._CARD_ONLINE_NAME_KEYS
             | self._CARD_IDENTITY_KEYS | self._CARD_LOCATION_KEYS
@@ -2603,18 +2839,13 @@ class ShadowMemoryStore:
                 section = _fact_section(m)
                 if section not in sections:
                     continue
-                if section == "近况":
-                    # 「今天/今晚」类状态只保留最近 7 天；更早的留在库里，但不再每轮翻出来。
-                    seen = _iso(m.get("last_observed_at")) or _iso(m.get("created_at"))
-                    if seen and (now_dt - seen).days > 7:
-                        continue
                 out.append(m)
             return out
 
         def _section(label: str, items: list[dict], limit: int = 3, width: int = 70) -> None:
             vals: list[str] = []
             for m in _ranked(items):
-                value = str(m.get("value") or "").strip().rstrip("。；;")
+                value = lifecycle.display(m).strip().rstrip("。；;")
                 if not value or any(_value_dup(value, old) for old in vals):
                     continue
                 vals.append(value[:width])
@@ -2670,8 +2901,11 @@ class ShadowMemoryStore:
             _line("兴趣", interest_text, interests)
 
         _section("雷区", _rest_facts("雷区"), limit=3, width=60)
-        _section("过去", _rest_facts("过去"), limit=2, width=80)
+        _section("过去", past + _rest_facts("过去"), limit=2, width=80)
         _section("近况", _rest_facts("近况"), limit=3, width=80)
+
+        if name := _self_reference(active, authored_text):
+            _line("灰泽满在这段私聊中的自称", name, [], identity=True)
 
         # 身份行保持最前；其余行相关度优先，同分仍沿用默认栏目顺序。
         lines.sort(key=lambda row: (not row[1], -row[2] if not row[1] else 0))
@@ -2694,6 +2928,8 @@ class ShadowMemoryStore:
         session_id: str | None = None,
         used_ids: list | None = None,
         include_facts: bool = True,
+        authored_text: str | None = None,
+        recent_bot_text: str = "",
     ) -> str:
         """靠前注入：相处方式行为句 + 话题相关事实（system，个体适配）。
 
@@ -2702,7 +2938,8 @@ class ShadowMemoryStore:
         """
         active = self._active_memories(user_id, now=now, session_id=session_id)
         return self._fit(self._preference_lines(active, query or "", used_out=used_ids,
-                                                now=now, include_facts=include_facts),
+                                                now=now, include_facts=include_facts,
+                                                authored_text=authored_text, recent_bot_text=recent_bot_text),
                          PREFERENCE_BUDGET_CHARS)
 
     def build_ritual_hint(self, user_id: str, query: str, *,
@@ -2743,7 +2980,8 @@ class ShadowMemoryStore:
             return ""
         memory = habits[0]
         meta = _habit_meta(memory)
-        if _habit_mentioned_recently(memory, meta, recent_bot_text):
+        if (not lifecycle.topics(query) & lifecycle.topics(str(memory.get("value") or ""))
+                and _habit_mentioned_recently(memory, meta, recent_bot_text)):
             return ""
         rendered = _habit_display_value(memory.get("value"))
         if meta.get("type") == "interaction":

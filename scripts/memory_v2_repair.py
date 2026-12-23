@@ -29,7 +29,7 @@
 
     python scripts/memory_v2_repair.py                # 只看，不写（默认）
     python scripts/memory_v2_repair.py --write        # 落盘，先自动备份
-    python scripts/memory_v2_repair.py --user 3076669330 --write   # 只修一个人
+    python scripts/memory_v2_repair.py --user 900000006 --write   # 只修一个人
 """
 import argparse
 import asyncio

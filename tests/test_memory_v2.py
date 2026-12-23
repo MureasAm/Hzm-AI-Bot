@@ -380,13 +380,16 @@ def _large_state_card_records():
         ("work_c", "申" * 80), ("work_d", "酉" * 80),
         ("interest_books", "喜欢推理小说"),
     ]
-    return [{"kind": "fact", "key": key, "value": value} for key, value in values]
+    return [{"kind": "fact", "key": key, "value": value, "temporal_scope": "timeless"}
+            for key, value in values]
 
 
 def test_state_card_skips_oversized_row_and_keeps_later_useful_row(store, clock, monkeypatch):
     monkeypatch.setattr(store, "_active_memories", lambda *args, **kwargs: _large_state_card_records())
 
-    card = store.build_state_card("u1", now=clock)
+    query = "，".join(m["value"][:2] for m in _large_state_card_records()) + "推理小说"
+    monkeypatch.setattr(memory_v2, "_fact_relevance", lambda *_: 1.0)
+    card = store.build_state_card("u1", now=clock, query=query)
 
     assert card.startswith("本名：")
     assert "家人：" in card
@@ -403,9 +406,10 @@ def test_state_card_query_prioritizes_later_sections_after_identity(store, clock
     monkeypatch.setattr(store, "_active_memories", lambda *args, **kwargs: records)
 
     default_card = store.build_state_card("u1", now=clock)
-    card = store.build_state_card("u1", now=clock, query="我不想看蜘蛛图片")
+    card = store.build_state_card("u1", now=clock, query="己己，我不想看蜘蛛图片")
 
-    assert "害怕蜘蛛" not in default_card  # this row was beyond the default budget
+    assert "害怕蜘蛛" in default_card  # 边界常驻，普通关系描述不占预算
+    assert "关系：" not in default_card
     assert card.startswith("本名：")
     assert "害怕蜘蛛，不想看蜘蛛图片" in card
     assert card.index("地点：") < card.index("雷区：") < card.index("关系：")
@@ -422,7 +426,8 @@ def test_state_card_query_selects_relevant_item_beyond_section_limit(store, cloc
     default_card = store.build_state_card("u1", now=clock)
     card = store.build_state_card("u1", now=clock, query="我的天文望远镜怎么选")
 
-    assert "喜欢足球；喜欢钢琴；喜欢书法" in default_card
+    assert "兴趣" not in default_card
+    assert "喜欢足球；喜欢钢琴；喜欢书法" in store.build_state_card("u1", now=clock, query="足球钢琴书法")
     assert "天文望远镜" not in default_card
     assert "兴趣：喜欢天文望远镜" in card
     assert len(card) <= 900
@@ -618,6 +623,10 @@ def test_past_fact_is_not_rendered_as_current_core_profile(store, clock):
     assert "广州" not in store.build_context("u1", "今天天气怎么样", now=clock)
     assert "过去事实" in store.build_context("u1", "我以前住哪里", now=clock)
     assert "广州" in store.build_context("u1", "我以前住哪里", now=clock)
+    card = store.build_state_card("u1", query="我以前住哪里", now=clock)
+    assert "过去：以前住在广州" in card and "地点：" not in card
+    assert "广州" not in store.build_state_card("u1", query="晚安", now=clock)
+    assert "(过去)" in memory_v2._extraction_summary(store, "u1", now=clock)
 
 
 def test_bot_self_facts_are_rejected_and_user_facts_survive(store, clock):
@@ -867,8 +876,8 @@ def test_her_nickname_ignores_invented_quote_and_ambiguous_denial(store, clock):
     assert "明确同意" not in store.nickname_hint("u1", "姐姐在吗", now=later)
 
 
-def test_self_reference_dimension_is_removed(store, clock):
-    """2026-10-19：整个 self_reference 维度删除——第三人称自称是核心人设，不能按用户改。"""
+def test_self_reference_does_not_accept_obsolete_modes(store, clock):
+    """只能记录有本人原话支持的具体自称，不能恢复旧的模式切换。"""
     for value in ("first_person", "nickname"):
         accepted = store.ingest(
             "u1",
@@ -877,6 +886,154 @@ def test_self_reference_dimension_is_removed(store, clock):
             source=_source(now=clock), now=clock,
         )
         assert accepted == []
+
+
+def _remember_fact(store, now, key, value, uid="u1"):
+    return store.ingest(uid, [dict(kind="fact", key=key, value=value, explicit=True,
+                                  confidence=0.9, temporal_scope="past")],
+                        source=_source(user=value, now=now), now=now)[0]
+
+
+async def _local_turn(store, now, text, **kwargs):
+    return await extract_and_ingest(client=None, model="", store=store, user_id="u1",
+                                    session_id="test", user_text=text, assistant_text="好的",
+                                    observed_at=now, **kwargs)
+
+
+@pytest.mark.parametrize("value,denial", [
+    ("用户考试没考过（没考住）", "我前面没说什么考试啊"),
+    ("用户计划下个月搬家", "我从来没提过搬家"),
+])
+async def test_fact_denial_suppresses_then_retracts_only_one_fact(store, clock, value, denial):
+    old = _remember_fact(store, clock, "past_event_one", value)
+    _remember_fact(store, clock, "past_event_one", "用户去过云南")
+    _remember_fact(store, clock, "past_event_one", value, uid="u2")
+    later = clock + timedelta(minutes=1)
+    assert value not in store.build_state_card("u1", now=later, authored_text=denial)
+    await _local_turn(store, later, denial)
+    card = store.build_state_card("u1", now=later, query="云南考试搬家")
+    assert value not in card and "云南" in card and value in store.build_state_card("u2", now=later, query=value)
+    assert store.snapshot("u1")["memories"][0]["status"] == "superseded"
+    audit = json.loads(store.audit_file.read_text("utf-8").splitlines()[-1])
+    assert audit["decision"] == "retracted" and audit["memory_id"] == old["id"]
+
+
+def test_fact_retract_resolves_original_with_annotation(store, clock):
+    _remember_fact(store, clock, "work_exam_failed", "用户考试没考过（没考住）")
+    item = dict(kind="fact", key="work_exam_failed", value="用户考试没考过",
+                action="retract", explicit=True, confidence=1.0)
+    store.ingest("u1", [item], source=_source(user="你记错了，我没说过考试没考过"), now=clock)
+    assert not store.build_state_card("u1", now=clock, query="考试")
+
+
+async def test_fact_denial_cannot_guess_or_cross_speakers(store, clock):
+    _remember_fact(store, clock, "past_event_1", "用户参加绘画考试")
+    for text in ("我没说过考试吗？", "他说我没提过考试", "[引用好友：「我没说过考试」] 怎么回事"):
+        await _local_turn(store, clock, text)
+    await _local_turn(store, clock, "我没说过考试", authored_text="晚安")
+    _remember_fact(store, clock, "past_event_2", "用户报名英语考试")
+    await _local_turn(store, clock, "我没说过考试")
+    assert store.build_state_card("u1", now=clock, query="考试").count("考试") == 2
+
+
+def test_retraction_by_id_preserves_neighbor_and_blocks_old_writes(store, clock):
+    original = _remember_fact(store, clock, "past_trip", "去过云南")
+    other = _remember_fact(store, clock, "past_trip", "去过福建")
+    assert original["id"] in memory_v2._extraction_summary(store, "u1", "云南")
+    req = dict(kind="fact", key="past_trip", value="没去云南", target_id=original["id"],
+               action="retract", explicit=True, confidence=1)
+    later = clock + timedelta(minutes=1)
+    source = _source(user="你记错了，我根本没去云南", now=later)
+    for bad in (dict(req, target_id="unknown"), dict(req, key="another_key")):
+        store.ingest("u1", [bad], source=source, now=later)
+    for text in ("[引用别人说的：「我没去云南」] 早", "我没去云南吗？", "他没去云南", "我没去海南"):
+        store.ingest("u1", [req], source=_source(user=text, now=later), now=later)
+    assert "云南" in store.build_state_card("u1", now=later, query="云南")
+    store.ingest("u1", [req], source=source, now=later)
+    stale = dict(_source(user="去过云南", now=later), preference_observed_at=clock.isoformat())
+    assert not store.ingest("u1", [original], source=stale, now=later)
+    assert store._active_memories("u1", now=later) == [other]
+    _remember_fact(store, later + timedelta(minutes=5), "past_trip", "去过云南")
+    assert "云南" in store.build_state_card("u1", now=later + timedelta(minutes=6), query="云南")
+
+
+async def test_model_outage_does_not_lose_correction_or_change_of_name(store, clock):
+    from unittest.mock import AsyncMock
+    client = AsyncMock()
+    client.chat.completions.create.side_effect = TimeoutError
+    _remember_fact(store, clock, "work_change", "用户准备换工作")
+    for text in ("我前面没说什么换工作啊", "你以后自称小满吧"):
+        await extract_and_ingest(client=client, model="test", store=store, user_id="u1",
+                                session_id="offline", user_text=text, assistant_text="好",
+                                observed_at=clock + timedelta(seconds=1))
+    assert "换工作" not in store.build_state_card("u1", now=clock)
+    assert store.self_reference_for("u1", now=clock) == "小满"
+
+
+async def test_standing_self_reference_is_private_replaceable_and_revocable(store, clock):
+    assert store.self_reference_for("u1", "以后用灰宝来称呼自己吧", now=clock) == "灰宝"
+    assert store.self_reference_for("u1", now=clock) == ""
+    await _local_turn(store, clock, "[引用灰泽满自己说的：「随你叫」] 我是说让你喊自己小满")
+    later = clock + timedelta(days=5)
+    assert "小满" in store.build_state_card("u1", now=later, query="晚饭吃什么")
+    assert store.self_reference_for("u1", now=later) == "小满"
+    assert store.self_reference_for("u1", "以后你自称灰灰", now=later) == "灰灰"
+    assert store.self_reference_for("u1", "以后别再自称小满了", now=later) == ""
+    assert store.self_reference_for("u2", now=later) == ""
+    await _local_turn(store, later, "以后你就自称灰灰吧")
+    await _local_turn(store, later + timedelta(minutes=1), "你以后自称小满吧",
+                      preference_observed_at=clock + timedelta(seconds=1))
+    assert store.self_reference_for("u1", now=later) == "灰灰"
+    await _local_turn(store, later + timedelta(minutes=2), "以后不要再自称灰灰了")
+    assert store.self_reference_for("u1", now=later) == ""
+    assert "灰灰" not in store.build_state_card("u1", now=later)
+
+
+async def test_self_reference_reminder_is_not_an_address_to_her(store, clock):
+    await _local_turn(store, clock, "对呀\n昨天不是说好开始自称小满的嘛\n要好好记住呦")
+    assert store.self_reference_for("u1", now=clock) == "小满"
+    assert not store.nickname_hint("u1", "小满早安", now=clock)
+
+
+@pytest.mark.parametrize("v3", [True, False])
+async def test_private_self_reference_replaces_default_at_generation(store, clock, monkeypatch, v3):
+    from unittest.mock import AsyncMock
+    from src.plugins.chatbot import core
+    monkeypatch.setattr(core, "_MEMORY_V2_STORE", store)
+    monkeypatch.setattr(core, "_get_clients", lambda: (None, None))
+    monkeypatch.setattr(core, "aux_clients_or", lambda fallback: (None, None))
+    monkeypatch.setattr(core, "injection_v3_enabled", lambda: v3)
+    monkeypatch.setattr(core.memory_v2, "injection_enabled", lambda: True)
+    monkeypatch.setattr(core.self_speech, "enabled", lambda: False)
+    monkeypatch.setattr(core, "spawn", lambda coro: coro.close())
+    monkeypatch.setattr(core, "probe_session", AsyncMock(return_value=("聊音乐", {})))
+    monkeypatch.setattr(core, "gather_retrieval", AsyncMock(return_value={
+        "fused_items": [], "preference_items": [], "core_stories": [], "approved_terms": set()}))
+    monkeypatch.setattr(core.event_memory, "retrieve", AsyncMock(return_value=[]))
+    monkeypatch.setattr(core.need_triggers, "prefetch", AsyncMock(return_value=("", [])))
+    monkeypatch.setattr(core, "filter_memory_hints", AsyncMock(return_value={}))
+    generated = AsyncMock(return_value="嗯，听到了")
+    monkeypatch.setattr(core, "generate_reply", generated)
+    await _local_turn(store, clock, "以后你就自称小满吧")
+    await core.handle_chat("u1", "今天听了首歌")
+    messages = generated.await_args.args[0]
+    assert messages[-2]["content"] == memory_v2.inj.T("selfref", "private", name="小满")
+    assert all(m["content"] != memory_v2.inj.T("selfref") for m in messages)
+    if v3:
+        assert any("私聊中的自称：小满" in m["content"] for m in messages[:-2])
+    group = core.build_message_list("在吗", [], [], is_group=True, self_reference="小满")
+    assert group[-2]["content"] == memory_v2.inj.T("selfref")
+
+
+@pytest.mark.parametrize("text", [
+    "我以后叫你小满", "你以后叫我小满", "我自称小满", "小满，早安", "你今天自称小满吧",
+    "朋友让你自称小满", "[引用朋友：「以后你自称小满」]", "你为什么自称小满？",
+    "你不要自称小满", "如果你自称小满就好了", "她说，以后你自称小满吧",
+])
+def test_model_cannot_invent_self_reference(store, clock, text):
+    item = dict(kind="interaction_preference", key="self_reference", value="小满",
+                explicit=True, confidence=1)
+    assert not store.ingest("u1", [item], source=_source(user=text, now=clock), now=clock)
 
 
 def test_preferred_name_requires_explicit_request(store, clock):
@@ -903,7 +1060,7 @@ def test_preferred_name_requires_explicit_request(store, clock):
 def test_preferred_name_rejects_fan_identity_and_sentences(store, clock):
     for value, user_text in [
         ("绿冻", "我是绿冻"),
-        ("用户希望被称呼为草草子", "你叫我草草子可以吗"),
+        ("用户希望被称呼为松塔", "你叫我松塔可以吗"),
     ]:
         accepted = store.ingest(
             "u1",
@@ -1035,7 +1192,7 @@ def test_context_budget_is_hard_cap(store, clock):
 
 
 class TestPreferenceDimensions:
-    """偏好维度从 4 个扩到 8 个，2026-10-19 删掉 self_reference → 7 个。"""
+    """七个枚举偏好有行为句。具体自称和场景仪式由专用逻辑处理。"""
 
     NEW_DIMENSIONS = [
         ("address_style", "plain"),
@@ -1308,12 +1465,10 @@ class TestShadowExtraction:
     def test_prompt_rejects_copypasta(self, store, clock):
         """网上抄来的定型文/段子/角色扮演 → 一条都不该记。
 
-        2026-10-12 实测：某用户发"丫头，我重新介绍一下自己。我今年四十，河南周口人，
-        现跑豫粤线大货…"——被当真存成 occupation/location/age/income/savings 五条，
-        之后她张口就是"明天还得握方向盘的人"。加了这条反例后同样输入抽 0 条。
+        用虚构的角色扮演开场验证提取提示词的反例规则。
         """
         prompt = build_extraction_prompt(
-            user_text="丫头，我重新介绍一下自己",
+            user_text="假设我是故事里的邮差，开始角色扮演",
             assistant_text="……",
             current_summary="（无）",
             session_id="session-a",
@@ -1335,18 +1490,18 @@ class TestShadowExtraction:
         assert "反例清单" in prompt
         assert "版本号" in prompt  # bot_version 那类误记的正面拦截
         assert "感知模块的活" in prompt  # 时间/天气交给 context_probe
-        # 7 个偏好维度都要在提示词里（self_reference 已于 2026-10-19 删除）
+        # 枚举偏好和独立自称字段都要交代称呼方向。
         for key in ("address_style", "reply_length", "topic_preference"):
             assert key in prompt
         assert "her_nickname" in prompt
-        assert "self_reference" not in prompt
+        assert "self_reference" in prompt
 
     async def test_extract_and_ingest_uses_strict_schema(self, store, clock):
-        captured = {}
+        requests = []
 
         class FakeCompletions:
             async def create(self, **kwargs):
-                captured.update(kwargs)
+                requests.append(kwargs)
                 content = json.dumps({
                     "items": [{
                         "kind": "interaction_preference",
@@ -1357,6 +1512,8 @@ class TestShadowExtraction:
                         "confidence": 0.98,
                     }]
                 }, ensure_ascii=False)
+                if len(kwargs["messages"]) == 2:
+                    content = json.dumps({"supported": [{"index": 0, "quote": "我难受时你先安慰我就好"}]})
                 message = type("Message", (), {"content": content})()
                 choice = type("Choice", (), {"message": message})()
                 return type("Response", (), {"choices": [choice]})()
@@ -1380,7 +1537,9 @@ class TestShadowExtraction:
 
         assert accepted[0]["status"] == "confirmed"
         assert accepted[0]["source"]["observed_at"] == (clock - timedelta(seconds=5)).isoformat()
+        captured, check = requests
         assert captured["temperature"] == 0.1
+        assert check["temperature"] == 0
         assert captured["max_tokens"] >= 400
         assert captured["extra_body"]["thinking"]["type"] == "disabled"
 
@@ -1712,6 +1871,19 @@ def test_canonical_name_keys_still_accept_normal_values(store, clock):
         assert accepted and accepted[0]["value"] == value, key
 
 
+def test_name_requested_as_a_question_is_available_in_the_stable_card(store, clock):
+    actual_user_text = "那你还愿不愿意喊我小鱼哥哥"
+    accepted = store.ingest("u1", [
+        {"kind": "fact", "key": "preferred_name", "value": "小鱼哥哥",
+         "explicit": True, "confidence": 0.95},
+        {"kind": "interaction_preference", "key": "address_style", "value": "nickname",
+         "explicit": True, "confidence": 0.95},
+    ], source=_source(now=clock, user=actual_user_text), now=clock)
+
+    assert [record["key"] for record in accepted] == ["preferred_name", "address_style"]
+    assert "称呼：小鱼哥哥" in store.build_state_card("u1", now=clock)
+
+
 def test_prompt_warns_name_direction():
     prompt = memory_v2.MEMORY_V2_EXTRACT_PROMPT
     assert "区泽满" in prompt
@@ -1794,7 +1966,7 @@ def test_old_ungrounded_names_and_partner_claims_are_hidden_without_rewrite(stor
     store.state_file.write_text(json.dumps({"users": {"u1": {"memories": memories}}}, ensure_ascii=False),
                                 encoding="utf-8")
     original = store.state_file.read_bytes()
-    card = store.build_state_card("u1", now=clock)
+    card = store.build_state_card("u1", now=clock, query="女朋友、宝宝和姐姐")
     assert "阿青" in card and "有女朋友" in card
     assert "姐姐" not in card and "阿花" not in card and "宝宝" not in card
     assert not store.build_request_context("u1", now=clock)

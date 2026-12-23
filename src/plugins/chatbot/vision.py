@@ -1,6 +1,6 @@
 """视觉理解：把图片转成一段文字描述，供对话注入与动态配图描述复用。
 
-默认视觉模型跟主模型同一条线路（gemini）；配 `VISION_MODEL=glm-4.6v` 可切回智谱。
+VISION_USE_AUX_POOL 开启时共用辅助模型名单，关闭时使用独立视觉配置。
 无论哪家，**输出都是文字描述**——主模型从来看不到图片像素，所以"换视觉模型"
 改变的是描述的准确度/风格，不改变主模型的看图能力。
 
@@ -176,7 +176,6 @@ async def describe_image_bytes(client, data: bytes, model: str = None) -> str:
     if not data or len(data) > MAX_IMAGE_BYTES:
         print("⚠️ 图片为空或超 15MB，跳过视觉描述")
         return ""
-    mime = _detect_image_mime(data)
     try:
         # 统一转 JPEG，避开模型不支持的 WEBP 等。解码+重编码是纯 CPU（大图近百毫秒），
         # 放线程里跑，别卡住事件循环（一批多图是 gather 并发进来的）。
@@ -184,7 +183,11 @@ async def describe_image_bytes(client, data: bytes, model: str = None) -> str:
     except Exception as e:
         print(f"⚠️ 图片解码/转码失败（忽略）: {e}")
         return ""
-    data_uri = _to_data_uri(data, "image/jpeg")
+    return await _describe_data_uri(client, _to_data_uri(data, "image/jpeg"), model)
+
+
+async def _describe_data_uri(client, data_uri: str, model: str) -> str:
+    """已编码的图片共用请求、用量记录和失败回退。"""
     try:
         resp = await client.chat.completions.create(
             model=model,
@@ -208,26 +211,7 @@ async def describe_image_bytes(client, data: bytes, model: str = None) -> str:
 async def describe_image(client, source: str, model: str = None) -> str:
     """描述图片。client 由调用方传入（运行时用 config.get_vision_client()）。"""
     if source.startswith("data:"):
-        data_uri = source
-        model = model or get_vision_model()
-        try:
-            resp = await client.chat.completions.create(
-                model=model,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": VISION_PROMPT},
-                        {"type": "image_url", "image_url": {"url": data_uri}},
-                    ],
-                }],
-                max_tokens=VISION_MAX_TOKENS,
-                **_extra_params(model),
-            )
-            log_cache_usage(resp, "看图")
-            return extract_chat_content(resp)
-        except Exception as e:
-            print(f"⚠️ 视觉模型调用失败: {e}")
-            return ""
+        return await _describe_data_uri(client, source, model or get_vision_model())
     try:
         print(f"[视觉] 下载图片: {source[:100]}")
         data = await _read_image_bytes(source)

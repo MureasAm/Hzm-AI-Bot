@@ -2,7 +2,7 @@
 """周表图 OCR：把"每周直播时间表"图写成 persona/injection/02_schedule/schedule.json 的 weekly。
 
 **单一真值**：手动脚本 `scripts/update_schedule.py`（双击「更新周表.bat」）和
-B 站置顶周表自动检测（`bili_bridge._push_week_table`）都走这里，别再各写一份 OCR。
+B 站置顶周表自动检测（`bili_bridge._sync_week_table_image`）都走这里，别再各写一份 OCR。
 
 识图走阿里云百炼千问（DASHSCOPE），key 默认从 `D:\\CLAUDE CODE\\.env` 读，
 也可用环境变量 `SCHEDULE_OCR_API_KEY` / `SCHEDULE_OCR_MODEL` 覆盖。

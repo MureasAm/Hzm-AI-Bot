@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import datetime
 
 from .bg import spawn
+from . import aux_runtime
 from .constants import (
     SYSTEM_PROMPT_FILE, THINKING_DISABLED,
     CHAT_TEMPERATURE, CHAT_FREQUENCY_PENALTY, CHAT_MAX_TOKENS,
@@ -29,17 +30,16 @@ from .memory import (
 )
 from .rag import embed_query
 from .retrieval import (
-    retrieve_corpus_candidates,
+    retrieve_corpus_candidates,  # noqa: F401 — trace_chain 与测试使用模块入口
     retrieve_preferences, retrieve_core_stories, fuse_and_truncate, select_behavior_item,
-    resolve_associations,
 )
-from .corpus_judge import judge_corpus
-from .chatlog import log_corpus_hits, log_block_hits, log_injection_trace, log_leak_guard
-from .config import get_llm_route, get_flag, strip_reasoning_prefix
+from .corpus_judge import judge_corpus  # noqa: F401 — trace_chain 与测试使用模块入口
+from .chatlog import log_corpus_hits, log_block_hits, log_injection_trace, log_leak_guard, log_understanding_trace
+from .config import get_llm_route, get_flag, strip_reasoning_prefix, _get_understanding_clients
 from .stickers import sticker_group_names
 from .constants import SPLIT_DELAY_MIN_MS, SPLIT_DELAY_MAX_MS  # noqa: F401 — test_core 校验分段延迟上下限时读它
 from . import context_probe
-from . import addressing
+from . import addressing, memory_grounding, memory_lifecycle, reply_evidence
 from . import group_memory
 from . import injection as inj
 from . import daily_memory
@@ -50,10 +50,11 @@ from . import self_speech
 from . import song_requests
 from . import songs
 from . import need_triggers
-from . import wiki_lookup
+from . import web_lookup, wiki_lookup
+from . import preunderstanding
 from .material_retrieval import retrieve_contextual_materials
 from .retrieval_context import RetrievalContext
-from .material_usage import MaterialUse, render_material_use
+from .material_usage import MaterialUse, corpus_source_excerpt, render_material_use
 from .turn_understanding import TurnUnderstanding, render_understanding
 from .llm_json import parse_json_object
 from .memory_context import filter_memory_hints
@@ -64,13 +65,14 @@ from .reply_style import (
     clean_reply, is_echo_reply, is_emotion_only_query, uses_time_hook, starts_with_name,
     uses_hollow_opener, repeated_formula, is_meta_silence, planning_leak_reason,
     template_reply_reason, remove_independent_template_sentences, template_rewrite_preserves,
-    extract_action_tags, strip_song_receipts, Reply,
+    extract_action_tags, extract_group_reply_tag, strip_song_receipts, Reply,
 )
 from .session_memory import (
     probe_session, build_session_context, get_session, is_emoji_msg, previous_session_note,
     mood_note, actions_note, last_song, voice_preference_note,
 )
 from .term_hints import terms_hint_block, term_match
+from .qq_faces import QQ_FACE_TOKEN
 
 
 _MEMORY_V2_STORE = memory_v2.ShadowMemoryStore()
@@ -84,7 +86,7 @@ def injection_v3_enabled() -> bool:
 def history_as_assistant_enabled() -> bool:
     """私聊历史改成原生 user/assistant turns（2026-11-19 默认开）。
 
-    只去掉「历史逐条转述」；引用改写、跨天日期本地化、群聊转述都还保留。
+    私聊保留跨天日期本地化。没有逐条原文的调用仍可改写当前引用。
     回退：`.env.prod` 设 `HISTORY_AS_ASSISTANT=0`。
     """
     return get_flag("HISTORY_AS_ASSISTANT", "1").strip().lower() not in (
@@ -312,24 +314,25 @@ def _split_fused(fused_items):
 
 
 def _corpus_with_uses(items, material_uses):
-    """用途与原文一起计预算；保留原文供事实评测和审计，不改人格数据。"""
+    """按获准引文截取可读原文并计入预算；审核摘要和完整底稿不上屏。"""
     uses = {(use.source, use.item_id): use for use in material_uses or []
             if isinstance(use, MaterialUse)}
     annotated = []
     for item in items:
         use = uses.get((item.source, item.item_id))
         if use is None:
-            annotated.append(item)
             continue
         original = item.extra.get('source_text', item.text)
-        annotated.append(replace(item, text=render_material_use(use) + '\n原文：' + original,
-                                 extra={**item.extra, 'source_text': original}))
+        excerpt = corpus_source_excerpt(original, use.quote)
+        if excerpt:
+            text = f'【当时自述，相对时间从那时算；计划不表示已经实行，也不证明现状】{excerpt}'
+            annotated.append(replace(item, text=text, extra={
+                **item.extra, 'source_text': original, 'evidence_text': excerpt}))
     return annotated
 
 
 # ==================== 名词库（terms/lorebook） ====================
 # load_terms 挪到了 persona.py（人格数据加载的归属地），reply_style / build_terms_note 都从 persona 取。
-from .persona import load_terms  # noqa: E402
 
 
 def build_terms_note(user_msg: str, denied_terms: set | None = None,
@@ -390,15 +393,18 @@ def build_terms_note(user_msg: str, denied_terms: set | None = None,
     return "；".join(notes) if notes else ""
 
 
-def _qq_face_of(msg: str) -> str:
-    """`[表情：可怜]` → `可怜`；不是纯 QQ 表情返回空串。
-
-    QQ 内置表情的含义**就是它的名字**，不需要模型去"理解"——见 handle_chat 里的用法。
-    """
-    t = (msg or "").strip()
-    if t.startswith("[表情：") and t.endswith("]"):
-        return t[len("[表情："):-1].strip()
-    return ""
+def _face_aware_query(raw: str, expanded: str) -> str:
+    """纯 QQ 表情保留原义；表情或多条消息中的正文不能被扩写为单一情绪。"""
+    text = (raw or "").strip()
+    single = QQ_FACE_TOKEN.fullmatch(text)
+    if single:
+        return f"用户发了一个「{single[1]}」的QQ表情"
+    has_face = QQ_FACE_TOKEN.search(text) is not None
+    if has_face and is_emoji_msg(text):
+        return f"用户发了这些表情：{text}"
+    if (has_face or "\n" in text or "？" in text or "?" in text) and is_emotion_only_query(expanded):
+        return text
+    return expanded
 
 
 def _hits_on_demand_term(msg: str) -> bool:
@@ -497,7 +503,7 @@ def build_message_list(user_msg: str, fused_items: list,
                        time_hint: str = "", prefetch_context: str = "", recall_context: str = "",
                        request_context: str = "",
                        reminders_context: str = "",
-                       state_stable: str = "", state_dynamic: str = "",
+                       state_stable: str = "", state_dynamic: str = "", self_reference: str = "",
                        event_context: str = "",
                        history_turns: list | None = None,
                        show_actions: bool = False, selected_terms: set | None = None,
@@ -505,7 +511,9 @@ def build_message_list(user_msg: str, fused_items: list,
                        material_uses: list[MaterialUse] | None = None,
                        association_use_ids: list[str] | None = None,
                        turn_understanding: TurnUnderstanding | None = None,
-                       show_sticker_action: bool = True) -> list:
+                       understanding_card: str = "",
+                       show_sticker_action: bool = True,
+                       web_local_facts: list[str] | None = None) -> list:
     """按优先级组装发送给模型的消息列表。
 
     fused_items 为融合后的 RetrievalItem 列表（corpus + behavior），按源分组注入。
@@ -681,6 +689,10 @@ def build_message_list(user_msg: str, fused_items: list,
     if understanding_note:
         messages.append({"role": "system", "content": understanding_note})
         _mark("turn_understanding")
+    if understanding_card:
+        messages.append({"role": "system",
+                         "content": inj.T("query_hint", "understanding", card=understanding_card)})
+        _mark("understanding")
 
     # 名词库（terms/lorebook）：核心词 always 注入 + 命中用户消息的词注入——让模型懂"绿冻/枪神8/slg"这类词并带对的态度
     _term_hits: list = []
@@ -692,6 +704,8 @@ def build_message_list(user_msg: str, fused_items: list,
         messages.append({"role": "system", "content": inj.T("terms", note=terms_note)})
         _mark("terms")
         _items("terms", _term_hits)
+        if web_local_facts is not None and _term_hits:
+            web_local_facts.append(terms_note)
 
     # 关联背景（作品 → 作者 → 喜好）：紧跟在名词库之后，段头文案在 07_terms/block.json。
     # 为什么单独一段：terms 是"这个词什么意思"，这里补的是"这个名字牵出什么"——
@@ -704,6 +718,8 @@ def build_message_list(user_msg: str, fused_items: list,
                          "content": inj.T("terms", "associations", note=association_context)})
         _mark("associations")
         _items("associations", association_entities or [])
+        if web_local_facts is not None:
+            web_local_facts.append(association_context)
 
     # 萌娘百科按需背景（未知专名）：只作事实参考，不混进名词库/关联背景。
     # 放在关联背景之后、会话记忆之前——先懂词，再接话。
@@ -712,6 +728,8 @@ def build_message_list(user_msg: str, fused_items: list,
         messages.append({"role": "system",
                          "content": inj.T("terms", "wiki_note", note=wiki_context)})
         _mark("wiki")
+        if web_local_facts is not None:
+            web_local_facts.append(wiki_context)
 
     # 会话级记忆（当前话题 + 本场事件）：让模型接得住会话调性
     if session_context:
@@ -812,8 +830,7 @@ def build_message_list(user_msg: str, fused_items: list,
             trace.setdefault("values", {})["events"] = event_context[:300]
 
     # 连续索要（客观事实，不含指令）：她需要知道"这已经是第几次了"。
-    # 短期历史只保留最近几轮。重复请求跨出窗口后仍需提供累计次数，
-    # 避免每轮都被当成第一次。
+    # 短期历史只保留最近几轮，跨轮重复请求仍需累计次数。
     # ⚠️ 这里**只给事实**（第几轮、之前在要什么），**不给"该不该答应"**——
     #    "怎么应对"是 behaviors 的事；而且实测"管怎么用"的说明无效、事实类信息有效。
     if same_request and int(same_request.get("count") or 1) >= 2:
@@ -969,7 +986,14 @@ def build_message_list(user_msg: str, fused_items: list,
     # 只在**所有注入之后、用户消息之前**留一句弱约束。实测（60 条真实消息）：
     # 名字自指 28%、第一人称 7%、才不 13%、名字+才 7%、名字起手 2%——
     # 比整段规则更自然，也避开了“名字+才”的固定句式。允许少量“我”，别再改回整段。
-    messages.append({"role": "system", "content": inj.T("selfref")})
+    # 同一个收尾位置二选一，避免默认名和私聊约定互相冲突。
+    if self_reference and not is_group:
+        selfref = inj.T("selfref", "private", name=self_reference)
+        if trace is not None:
+            trace.setdefault("values", {})["self_reference"] = self_reference
+    else:
+        selfref = inj.T("selfref")
+    messages.append({"role": "system", "content": selfref})
     hit_blocks.append("selfref")
     _mark("selfref")
 
@@ -1204,7 +1228,7 @@ async def update_memory_v2_shadow_task(
     use_model = (force_extract or get_flag("MEMORY_EXTRACT_GATE", "1") == "0"
                  or memory_v2.worth_extracting(msg))
     try:
-        deepseek_client, zhipu_client = _get_clients() if use_model else (None, None)
+        deepseek_client, zhipu_client = aux_clients_or(_get_clients) if use_model else (None, None)
         # 可选的提取模型覆盖（2026-10-27 成本 A/B）：
         # 默认跟随主模型；设 MEMORY_EXTRACT_MODEL=... 可只给提取换模型，不动主回复。
         model = get_flag("MEMORY_EXTRACT_MODEL", "") or _get_model_name()
@@ -1245,10 +1269,12 @@ def _weather_city_for(user_id: str) -> str:
         memories = _MEMORY_V2_STORE.snapshot(user_id).get("memories", [])
     except Exception:
         memories = []
+    now = datetime.now()
     for memory in memories:
-        if memory.get("kind") != "fact" or memory.get("status") not in {"confirmed", "active"}:
+        if memory.get("kind") != "fact" or memory.get("temporal_scope") == "past":
             continue
-        if str(memory.get("key")) not in _WEATHER_CITY_KEYS:
+        if (str(memory.get("key")) not in _WEATHER_CITY_KEYS
+                or not memory_v2.ShadowMemoryStore._memory_is_active(memory, now)):
             continue
         value = _WEATHER_CITY_PREFIX.sub("", str(memory.get("value") or "").strip())
         value = _WEATHER_CITY_TAIL.sub("", value).strip()
@@ -1259,10 +1285,7 @@ def _weather_city_for(user_id: str) -> str:
 
 _USER_NAME_KEYS = {"preferred_name", "name", "nickname"}
 
-# V2 昵称有时被存成带外壳的整句，例如「希望被叫纸鸢」。
-# 得把这层剥掉才拿得到名字本身。⚠️ **名单要够全**——漏一个词，这里就返回整句，
-# 下面那个"别老拿名字开头"的守卫会因为比对不上而**静默失效**。
-# 漏掉「被」这类外壳，会留下整句，导致后续名字匹配静默失败。
+# 昵称有时存成带外壳的整句，例如「希望被叫纸鸢」，需剥离外壳。
 _NAME_WRAPPERS = (
     "用户", "对方", "他", "她", "希望", "要求", "接受", "想要", "想让", "让",
     "被", "称呼为", "称呼", "称为", "称作", "自称", "名叫", "名字是", "名字叫",
@@ -1274,7 +1297,7 @@ def _bare_name_from(value: str) -> str:
     """从记忆值里取出裸名字：「希望被叫纸鸢」→「纸鸢」。
 
     值常被写成整句（提取模型不听话），所以两步：① **只取第一个逗号前那截**——
-    后面多半是"不叫lumen_example"这类补充说明；② 反复剥掉外壳词。剥不干净就返回原样
+    后面多半是"不叫hikami"这类补充说明；② 反复剥掉外壳词。剥不干净就返回原样
     （调用方有长度检查兜底）。
     """
     v = value.split("，")[0].split(",")[0].strip()
@@ -1298,6 +1321,8 @@ def _neutralize_group_history(lines: list[str]) -> list[str]:
     """
     out = []
     for ln in lines or []:
+        if is_bot_line(ln):
+            ln, _ = extract_group_reply_tag(ln)
         def _repl(m):
             label = m.group(2)
             if label.startswith("回群友"):
@@ -1313,7 +1338,7 @@ def _user_name_for(user_id: str) -> str:
     """用户希望被怎么称呼——用来判"她是不是又在拿名字当开头"。
 
     只从 V2 的 preferred_name/name/nickname 取。V2 的值常常是一整句
-    （"用户希望被称呼为纸鸢，或者lumen_example"），所以取第一个逗号前、再剥掉外壳、
+    （"用户希望被称呼为松塔哥，或者hikami"），所以取第一个逗号前、再剥掉外壳、
     且要求长度像名字（剥不干净的整句宁可返回空——返回错的还会**骗过**守卫）。
     （v1 卡 `user_name` 的首选层已于 2026-10-12 随 v1 清理撤掉。）
     """
@@ -1330,6 +1355,43 @@ def _user_name_for(user_id: str) -> str:
         if 1 <= len(value) <= 12:
             return value
     return ""
+
+
+_ADDRESS_NAME_ORDER = ("preferred_name", "address_terms", "nickname", "nickname_called", "name")
+
+
+def user_address_name(user_id: str) -> str:
+    """主动发言个性化用：取记忆里对这个用户的称呼。
+
+    顺序与用户卡“称呼”一致（preferred_name → address_terms → nickname →
+    nickname_called → name）；address_terms 可能写多个（「学长、机长」），取第一个。
+    没有可用称呼返回空串——调用方保留原文的“你/绿冻”。
+    """
+    try:
+        memories = _MEMORY_V2_STORE.usable_address_records(str(user_id))
+    except Exception:
+        return ""
+    for key in _ADDRESS_NAME_ORDER:
+        for memory in memories:
+            if memory.get("kind") != "fact" or memory.get("status") not in {"confirmed", "active"}:
+                continue
+            if str(memory.get("key")) != key:
+                continue
+            raw = str(memory.get("value") or "").strip()
+            if key == "address_terms":
+                raw = re.split(r"[、,，/]", raw)[0].strip()
+            value = _bare_name_from(raw).strip()
+            if 1 <= len(value) <= 12:
+                return value
+    return ""
+
+
+def user_state_card(user_id: str) -> str:
+    """主动发言个性化用：取这个用户的稳定记忆卡（称呼/身份/地点/相处/仪式）。"""
+    try:
+        return (_MEMORY_V2_STORE.build_state_card(str(user_id)) or "").strip()
+    except Exception:
+        return ""
 
 
 # 称呼预算（2026-10-23）：最近 5 轮（10 行）里她叫对方名字的次数达到阈值，
@@ -1389,8 +1451,13 @@ async def gather_retrieval(query_text: str, retrieval_query: str, history_text: 
                            is_user_msg: bool = True,
                            extra_preference_ids: list | None = None,
                            context: RetrievalContext | None = None, *,
-                           song_text: str = "") -> dict:
+                           song_text: str = "", u_ready: bool = False) -> dict:
     """回复按对话语境筛选材料；动态广播保留原有公共素材检索。"""
+    if is_user_msg:
+        resolved = _face_aware_query(query_text, retrieval_query)
+        if resolved != retrieval_query and context is not None:
+            context = replace(context, resolved_text=resolved)
+        retrieval_query = resolved
     context = context or RetrievalContext(
         query_text, resolved_text=retrieval_query, history=history_text,
         is_user_msg=is_user_msg)
@@ -1402,14 +1469,16 @@ async def gather_retrieval(query_text: str, retrieval_query: str, history_text: 
               "wiki_entities": [], "entity_mentions": {},
               "embedding_available": True, "selection_trace": {"available": True}, "context": context,
               "material_uses": [], "association_use_ids": []}
-    if not (query_text and not is_emoji_msg(query_text)) or is_emotion_only_query(retrieval_query):
+    if (not query_text or is_emoji_msg(query_text)
+            or (retrieval_query != query_text and is_emotion_only_query(retrieval_query))):
         if is_user_msg:
             result["context"] = replace(context, needs=())
         return result
     try:
         await _fill_retrieval(result, query_text, retrieval_query, history_text,
                               deepseek_client, zhipu_client, load_persona_rules(), is_user_msg,
-                              extra_preference_ids, context=context, song_text=song_text)
+                              extra_preference_ids, context=context, song_text=song_text,
+                              u_ready=u_ready)
     except Exception as error:
         if is_user_msg:
             # 异常不能把未判需求的 None 继续传给事件/个人提示，亦不保留半成品材料。
@@ -1433,11 +1502,14 @@ async def gather_retrieval(query_text: str, retrieval_query: str, history_text: 
 async def _fill_retrieval(result: dict, query_text: str, retrieval_query: str, history_text: str,
                           deepseek_client, zhipu_client, behaviors, is_user_msg: bool,
                           extra_preference_ids: list | None = None,
-                          context: RetrievalContext | None = None, *, song_text: str = "") -> None:
+                          context: RetrievalContext | None = None, *, song_text: str = "",
+                          u_ready: bool = False) -> None:
     """回复先判资料需求，再召回和确认；动态广播只检索公共素材。"""
     classifier_kwargs = {"context": context} if context is not None else {}
     if song_text:
         classifier_kwargs["song_text"] = song_text
+    if u_ready:
+        classifier_kwargs["include_understanding"] = False
     context = context or RetrievalContext(query_text, resolved_text=retrieval_query,
                                            history=history_text, is_user_msg=is_user_msg)
     l3 = {"behavior": "", "same_request": {"what": "", "count": 1},
@@ -1455,14 +1527,18 @@ async def _fill_retrieval(result: dict, query_text: str, retrieval_query: str, h
         query_vector = await embed_query(zhipu_client, context.query)
     result["l3"] = l3
     result["embedding_available"] = bool(query_vector)
-    if is_user_msg and "needs_ok" in l3:
+    # 只在本轮传给事件检索。保留实际输入，避免复用到不同的指代补全上。
+    if is_user_msg and query_vector:
+        result["query_embedding"] = (context.query, query_vector)
+    if is_user_msg and "needs_ok" in l3 and not u_ready:
         understanding = l3.get("understanding")
         understanding = understanding if isinstance(understanding, TurnUnderstanding) else None
         context = replace(context, needs=tuple(l3.get("needs") or ()) if l3["needs_ok"] else (),
                           response_task=((understanding.request if understanding else
                                           str(l3.get("task") or ""))[:240] if l3["needs_ok"] else ""),
                           response_scope=str(l3.get("scope") or "") if l3["needs_ok"] else "",
-                          understanding=understanding)
+                          understanding=understanding,
+                          asks_personal_choice=bool(understanding) and l3.get("asks_personal_choice") is True)
     result["context"] = context
     if not is_user_msg:
         # 动态改写广播没有某位好友的交流现场，保持原有公共素材取法。
@@ -1481,9 +1557,10 @@ async def _fill_retrieval(result: dict, query_text: str, retrieval_query: str, h
     # 成功的L3已按同一语境确认；失败后的关键词候选不能自行获得注入权限。
     semantic_behavior = [behavior] if behavior and l3.get("behavior") else []
     fallback = behavior if behavior and not l3.get("behavior") else None
+    material_kwargs = {"include_wiki": False} if u_ready else {}
     materials = await retrieve_contextual_materials(
         context, query_vector, aux_clients_or(lambda: (deepseek_client, None))[0],
-        extra_preference_ids=extra_preference_ids, behavior_candidate=fallback)
+        extra_preference_ids=extra_preference_ids, behavior_candidate=fallback, **material_kwargs)
     result.update(materials)
     behavior_items = semantic_behavior + materials["behavior_items"]
     corpus_items = _corpus_with_uses(materials["corpus_items"], materials.get("material_uses"))
@@ -1511,6 +1588,7 @@ def _reminder_request_note(req: dict | None) -> str:
             f"回复里明确确认一次（例如“好，{when}提醒你”），不要只回“嗯”。")
 
 
+@aux_runtime.track_turn()
 async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
                       batch_summary: str = "", is_group: bool = False,
                       user_transcript: str = "", record_text: str = "",
@@ -1519,7 +1597,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
                       reply_to: str = "", *, timed_user_transcript: str = "",
                       defer_memory: bool = False, quoted_message_ids: tuple[str, ...] = (),
                       song_text: str | None = None, authored_text: str | None = None,
-                      can_suggest_sticker: Callable[[str], bool] | None = None) -> str:
+                      can_suggest_sticker: Callable[[str], bool] | None = None,
+                      image_inputs: list[str] | None = None) -> str:
     """处理一条用户消息，返回机器人回复。vision_desc 为图片描述；batch_summary 为批量归纳。
 
     is_group=True 时按群会话处理：user_id 传群号（会话历史按群记），
@@ -1540,8 +1619,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     """
     deferred_private = defer_memory and not is_group
     preference_observed_at = datetime.now() if not is_group and not deferred_private else None
-    deepseek_client, zhipu_client = _get_clients()
-    aux_client, _ = aux_clients_or(_get_clients)   # 辅助链（2026-10-29）：话题探测/直播记忆判走它
+    deepseek_client, zhipu_client = aux_clients_or(_get_clients)
+    aux_client = deepseek_client   # 辅助链（2026-10-29）：话题探测/直播记忆判走它
 
     # 短期记忆的说话人标签：群聊写成「群聊：甲：…」/「灰泽满（回甲）：…」，
     # 私聊保持原来的「用户：」/「灰泽满：」——历史一读就知道是群聊、她回的是谁，
@@ -1596,14 +1675,64 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     _prev_session_note = previous_session_note(user_id, include_when=not v3)
     retrieval_query = query_text
     probe_meta: dict = {}
-    if query_text:
-        # debug=True 只是为了拿到**这次探测已经算出来的** entities（作品/作者/地点/动物）——
-        # 不多调一次模型；生产路径的返回值仍是扩充后的检索 query。
-        retrieval_query, probe_meta = await probe_session(
-            user_id, query_text, history_text, aux_client, debug=True,
-            is_group=is_group, group_addressed=group_addressed)
+    u_enabled = preunderstanding.enabled()
+    images = [str(x) for x in (image_inputs or []) if str(x).strip()]
+    if query_text or (u_enabled and images):
+        if u_enabled:
+            u_client = aux_client
+            if images:
+                try:
+                    from .config import get_vision_client
+                    u_client = get_vision_client()
+                except Exception:
+                    u_client = aux_client
+            else:
+                try:
+                    u_client = _get_understanding_clients()
+                except Exception:
+                    u_client = aux_client
+            display_text = user_transcript if (user_transcript or "").strip() else None
+            retrieval_query, probe_meta = await aux_runtime.timed("理解前置", preunderstanding.understand_turn(
+                user_id, query_text, history_text, u_client, debug=True,
+                is_group=is_group, group_addressed=group_addressed,
+                images=images, display_text=display_text))
+        else:
+            # debug=True 只是为了拿到**这次探测已经算出来的** entities（作品/作者/地点/动物）——
+            # 不多调一次模型；生产路径的返回值仍是扩充后的检索 query。
+            retrieval_query, probe_meta = await aux_runtime.timed("会话理解", probe_session(
+                user_id, query_text, history_text, aux_client, debug=True,
+                is_group=is_group, group_addressed=group_addressed))
         if retrieval_query != query_text:
             print(f"[会话记忆] 短 query 扩充: 「{query_text}」→「{retrieval_query}」")
+    u_ready = bool(u_enabled and isinstance(probe_meta, dict) and probe_meta.get("_u"))
+    u_ok = u_ready and bool(probe_meta.get("_u_ok"))
+    if u_ready and images:
+        image_map = {}
+        for item in (probe_meta.get("images") or []):
+            if isinstance(item, dict):
+                try:
+                    image_map[int(item.get("index"))] = item
+                except (TypeError, ValueError):
+                    continue
+
+        def _fill_images(text):
+            if not text:
+                return text
+            def repl(match):
+                item = image_map.get(int(match.group(1)))
+                if item:
+                    content = str(item.get("content") or "").strip()
+                    meaning = str(item.get("meaning") or "").strip()
+                    if content:
+                        return f"[图片：{content}]"
+                    if meaning:
+                        return f"[图片：{meaning}]"
+                return "[图片]"
+            return re.sub(r"\[图(\d+)\]", repl, str(text))
+
+        user_transcript = _fill_images(user_transcript)
+        timed_user_transcript = _fill_images(timed_user_transcript)
+        record_text = _fill_images(record_text)
     # 命中已知术语：probe 的短 query 扩充可能猜错含义（如"富区"→"富拉尔基区"），
     # 术语自己已定义含义，回退用原文，避免错误扩充污染检索与语境提示
     if query_text and _hits_on_demand_term(query_text):
@@ -1612,10 +1741,7 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     # 踩坑：probe 会拿表情去"理解"，带上下文时容易猜偏（实测把它读成"无语"，
     # 于是回复变成"无语了？灰泽满又没说错什么"——而用户发的是"可怜"）。
     # 直接在代码层还原名字，确定性、且省一次 LLM 猜。
-    _face = _qq_face_of(query_text)
-    if _face:
-        retrieval_query = f"用户发了一个「{_face}」的QQ表情"
-        print(f"[表情] 按字面含义注入（不猜）: {retrieval_query}")
+    retrieval_query = _face_aware_query(query_text, retrieval_query)
     # 话题/事件已在本轮探测中更新，取最新会话状态
     session_context = build_session_context(user_id)
     _session_state = get_session(user_id)
@@ -1628,6 +1754,10 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     turn_context = RetrievalContext.from_probe(
         query_text, retrieval_query, history_text, probe_meta,
         is_group=is_group, addressed=group_addressed if is_group else True)
+    if u_ready and not u_ok:
+        # 理解前置失败：按空理解继续（不退回旧的第二套理解），资料权限 fail-closed
+        turn_context = replace(turn_context, needs=(), response_task="", response_scope="",
+                               understanding=None, asks_personal_choice=False)
 
     # --- 🃏 经典梗：所有入口都要按同一份语境确认，关键词不能直接决定回复 ---
     _confirm_history = ""
@@ -1666,8 +1796,27 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
             return reply
 
     # 各路候选在共享入口一次确认；关联与百科也不能只凭专名就放行。
-    ctx = await gather_retrieval(query_text, retrieval_query, history_text,
-                                 deepseek_client, zhipu_client, context=turn_context, **song_kwargs)
+    use_native_history = (not is_group) and history_as_assistant_enabled()
+
+    async def prepare_history():
+        # 有逐条记录时，生成用它作为本轮原文。只转述实际会进入历史的内容。
+        use_transcript = bool(user_transcript or timed_user_transcript)
+        if use_native_history:
+            if use_transcript or not self_speech.enabled():
+                return [], user_msg
+            return [], await self_speech.annotate_quotes(user_msg, deepseek_client)
+        if self_speech.enabled():
+            history, text = await self_speech.annotate_turn(
+                user_history_timed, "" if use_transcript else user_msg, deepseek_client)
+            return history, user_msg if use_transcript else text
+        return user_history_timed, user_msg
+
+    ctx, (hist_for_injection, gen_user_msg) = await aux_runtime.parallel(
+        ("资料检索", gather_retrieval(query_text, retrieval_query, history_text,
+                                    deepseek_client, zhipu_client, context=turn_context,
+                                    u_ready=u_ready, **song_kwargs)),
+        ("历史发言处理", prepare_history()),
+    )
     turn_context = ctx.get("context", turn_context)
     song_request = song_choice
     if song_kwargs and not song_request:
@@ -1680,10 +1829,11 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     core_stories = ctx["core_stories"]
     reminder_req = ctx.get("reminder")
 
-    wiki_context = ""
-    if wiki_lookup_enabled() and ctx.get("wiki_entities"):
+    async def lookup_wiki():
+        if u_ready or not wiki_lookup_enabled() or not ctx.get("wiki_entities"):
+            return ""
         try:
-            wiki_context = await asyncio.wait_for(
+            return await asyncio.wait_for(
                 wiki_lookup.wiki_context_for(
                     query_text, ctx["wiki_entities"], _known_wiki_terms(),
                     context=turn_context, allowed_entities=ctx["wiki_entities"],
@@ -1692,8 +1842,7 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
             print("⚠️ wiki 查询超时（忽略，不阻塞回复）")
         except Exception as e:
             print(f"⚠️ wiki 查询异常（忽略）: {str(e)[:100]}")
-    if wiki_context:
-        print(f"[wiki] 注入背景: {wiki_context[:60]}")
+        return ""
 
     # --- 🧠 长期记忆：**只有 V2**（2026-10-12 起 v1 整个删除）---
     # v1 的卡（user_memory/long_term/*.json）连同 memory_manager.py 一起清掉了；
@@ -1725,10 +1874,10 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
                              or weather_city)
 
     # 注入 v3：显式触发预取（系统侧，不占工具轮）；时间拆成 date/live 常驻 + 本场时段一次。
-    prefetch_context = ""
-    now_context = ""
-    time_hint = ""
-    if v3:
+    async def prepare_context():
+        if not v3:
+            await context_probe.warm_weather(weather_city)
+            return ""
         try:
             prefetch_context, _ = await asyncio.wait_for(
                 need_triggers.prefetch(
@@ -1740,6 +1889,16 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
             )
         except Exception:
             prefetch_context = ""
+        if not is_group:
+            try:
+                await asyncio.wait_for(context_probe.warm_weather(weather_city_turn), timeout=1.5)
+            except Exception:
+                pass
+        return prefetch_context
+
+    now_context = ""
+    time_hint = ""
+    if v3:
         now_context = context_probe.frame_now()
         is_new_session = (not user_history_timed) or (_gap_sec is None) or (_gap_sec > 3 * 3600)
         time_hint = context_probe.session_time_hint(
@@ -1751,39 +1910,54 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     # 避免同一件事在提示词里出现两遍。
     state_stable = ""
     state_dynamic = ""
+    self_reference = ""
     card_text = ""
+    recent_bot_text = ""
+    if not is_group:
+        recent_bot_text = reply_evidence.recent_replies(user_id)
+        if not recent_bot_text:
+            recent_bot_text = "\n".join(
+                bot_line_text(e["text"]) for e in get_user_history_entries(user_id)
+                if is_bot_line(e["text"]) and isinstance(e.get("t"), (int, float))
+                and 0 <= time.time() - e["t"] < 86400)
     event_context = ""
     profile_context = commitment_context = daily_context = ""
     request_context = ""
     emotion_context = ""
     memory_ids: list = []   # 本轮实际注入的记忆 id（注入轨迹用；群聊为 空）
     if not is_group and memory_v2.injection_enabled():
+        self_reference = _MEMORY_V2_STORE.self_reference_for(user_id, current_authored)
         if v3:
-            card = _MEMORY_V2_STORE.build_state_card(user_id, query=turn_context.query)
+            card = _MEMORY_V2_STORE.build_state_card(user_id, query=turn_context.query,
+                                                      authored_text=current_authored, recent_bot_text=recent_bot_text)
             if card:
                 card_text = card
                 state_stable = inj.T("state", "stable", lines=card)
         else:
             profile_context = _MEMORY_V2_STORE.build_preference_context(
-                user_id, retrieval_query, used_ids=memory_ids, include_facts=True)
+                user_id, retrieval_query, used_ids=memory_ids, include_facts=True,
+                authored_text=current_authored, recent_bot_text=recent_bot_text)
             request_context = _MEMORY_V2_STORE.build_request_context(
                 user_id, used_ids=memory_ids)
             if daily_memory.enabled():
-                daily_context = daily_memory.context(user_id)
+                daily_context = daily_memory.context(user_id, query=current_authored, recent_bot_text=recent_bot_text)
         commitment_context = _MEMORY_V2_STORE.build_commitment_context(
             user_id, retrieval_query, used_ids=memory_ids)
     # 事件背景：明确指涉过去/评价，或实体/话题命中时取 1–2 条；群聊不取。
-    if not is_group:
+    async def lookup_events():
+        if is_group:
+            return []
         _event_query = (query_text or "") + "\n" + (retrieval_query or "")
         _explicit = bool(re.search(
             r"(上次|之前|那天|那次|还记得|记得|我说过|我们说好|你答应|你忘了|"
             r"以前|当时|评价|什么样的人|了解我)", _event_query))
         try:
-            _events = await asyncio.wait_for(
+            return await asyncio.wait_for(
                 event_memory.retrieve(
                     user_id, _event_query,
                     entities=(probe_meta or {}).get("entities") if isinstance(probe_meta, dict) else None,
                     explicit=_explicit, zhipu_client=zhipu_client,
+                    query_embedding=ctx.get("query_embedding"),
                     judge_client=deepseek_client, judge_model=_get_model_name(),
                     limit=2 if _explicit else 1,
                     avoid_text=history_text, context=turn_context,
@@ -1791,14 +1965,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
                 timeout=4.0,
             )
         except Exception:
-            _events = []
-        if _events:
-            if v3 and card_text:
-                # 同一件事既在稳定卡、又被事件检索捞到时：把时间并进卡里，事件不再重复注。
-                card_text, _events = memory_v2.merge_events_into_card(card_text, _events)
-                state_stable = inj.T("state", "stable", lines=card_text) if card_text else ""
-            if _events:
-                event_context = inj.T("events", "main", context=event_memory.render_context(_events))
+            return []
+
     # 称呼证据：本轮直接称呼或追问以往叫法/答复时按词召回。
     nickname_hint = ""
     recall_context = ""
@@ -1822,11 +1990,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     habit_hint = ""
     ritual_hint = ""
     if not is_group and memory_v2.injection_enabled():
-        recent_bot_text = "\n".join(
-            bot_line_text(ln) for ln in get_user_history(user_id) if is_bot_line(ln)
-        )
         habit_hint = _MEMORY_V2_STORE.build_habit_hint(
-            user_id, query_text, recent_bot_text=recent_bot_text)
+            user_id, current_authored, recent_bot_text=recent_bot_text)
         if v3:
             # 仪式内容在稳定卡的「仪式」行；这里只在他这轮说到场景词时加一句“照做、别漏”。
             # 旧链路的【他的固定期待】带完整内容，但它没有迁到 v3（2026-11-18 补）。
@@ -1834,11 +1999,40 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     if not is_group and not v3:
         emotion_context = mood_note(user_id)
 
-    if not is_group:
+    async def select_hints():
+        if is_group:
+            return {}
         # 词面触发只形成候选，避免引用/第三人台词强行触发个人仪式和回查。
-        hints = await filter_memory_hints(aux_client, turn_context, {
+        return await filter_memory_hints(aux_client, turn_context, {
             "commitment_context": commitment_context, "ritual_hint": ritual_hint,
             "habit_hint": habit_hint, "nickname_hint": nickname_hint, "recall_context": recall_context})
+
+    # 这些查询只读取已经确定的本轮语境。按固定顺序消费结果，避免完成顺序影响注入。
+    wiki_context, prefetch_context, _events, hints = await aux_runtime.parallel(
+        ("百科", lookup_wiki()), ("预取与天气", prepare_context()),
+        ("事件记忆", lookup_events()), ("记忆提示", select_hints()),
+    )
+    if wiki_context:
+        print(f"[wiki] 注入背景: {wiki_context[:60]}")
+    if not is_group:
+        if _events:
+            topics = addressing.denied_topics(current_authored) | addressing.denied_current_topics(current_authored)
+            withdrawn = memory_grounding.unique_denials(
+                [e for e in _events if e.get("subject") == "user" and e.get("status") in {"planned", "ongoing"}],
+                "what", topics)
+            recent = memory_lifecycle.topics(recent_bot_text)
+            authored = addressing.author_text(current_authored)
+            _events = [e for e in _events if e not in withdrawn
+                       and (e.get("_retrieval_disputed") or e.get("subject") != "user"
+                            or not memory_grounding.challenged(authored, e.get("what", "")))
+                       and memory_lifecycle.allow_event(e, authored, recent, history_question=history_question)]
+        if _events:
+            if v3 and card_text:
+                # 同一件事既在稳定卡、又被事件检索捞到时：把时间并进卡里，事件不再重复注。
+                card_text, _events = memory_v2.merge_events_into_card(card_text, _events)
+                state_stable = inj.T("state", "stable", lines=card_text) if card_text else ""
+            if _events:
+                event_context = inj.T("events", "main", context=event_memory.render_context(_events))
         commitment_context, ritual_hint, habit_hint, nickname_hint, recall_context = (
             hints.get(key, "") for key in ("commitment_context", "ritual_hint", "habit_hint", "nickname_hint", "recall_context"))
 
@@ -1865,11 +2059,6 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     state_parts: list = []
     if v3:
         # 群聊也并进【当前状态】：时间/时段/本场话题；天气和情绪只对私聊有意义。
-        if not is_group:
-            try:
-                await asyncio.wait_for(context_probe.warm_weather(weather_city_turn), timeout=1.5)
-            except Exception:
-                pass
         _frame = now_context or context_probe.frame_now()
         if _frame:
             state_parts.append(_frame.replace("【当前时间】", "", 1))
@@ -1906,29 +2095,44 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     # --- 🧩 构建消息列表 ---
     # 天气预热：组消息前异步把城市 LocationID+天气取进缓存，build 时同步读缓存零阻塞
     # v3 的天气并进【当前状态】动态段，按需预热。
-    if not v3:
-        await context_probe.warm_weather(weather_city)
     # query_hint：短消息（≤4字）的语境扩充，仅当扩充句与原文不同时传入，帮模型理解短句
     query_hint = retrieval_query if (retrieval_query and retrieval_query != query_text) else ""
     # 语用注释（2026-10-31）：玩笑/反讽/预演这类“不是字面”的消息，单独给一条提示。
     # 与 query_hint 分开：它作用于任意长度，措辞也不能写成“短消息补全”。
     pragmatic_hint = ""
-    _pa = str(probe_meta.get("speech_act") or "")
-    _pn = str(probe_meta.get("pragmatic_note") or "").strip()
-    _sc = str(probe_meta.get("scene") or "").strip()
-    _st = str(probe_meta.get("implied_stance") or "").strip()
-    try:
-        _pc = float(probe_meta.get("pragmatic_confidence") or 0)
-    except (TypeError, ValueError):
-        _pc = 0.0
-    if _pn and _pc >= 0.6 and _pa in ("tease", "anticipation", "roleplay", "other") \
-            and not (is_group and not group_addressed):
-        # ⚠️ 群聊未点名时**禁用语用注释**：probe 容易把群友之间的「你/她/这事」
-        #    误判成在说灰泽满，因此只在明确点名时使用语用注释。
-        pragmatic_hint = ((f"场景：{_sc}。" if _sc else "")
-                          + _pn
-                          + (f"（更自然的反应：{_st}）" if _st else ""))
-        print(f"[语用] {_pa} → {pragmatic_hint[:60]}")
+    if u_ready:
+        query_hint = pragmatic_hint = ""
+    else:
+        _pa = str(probe_meta.get("speech_act") or "")
+        _pn = str(probe_meta.get("pragmatic_note") or "").strip()
+        _sc = str(probe_meta.get("scene") or "").strip()
+        _st = str(probe_meta.get("implied_stance") or "").strip()
+        try:
+            _pc = float(probe_meta.get("pragmatic_confidence") or 0)
+        except (TypeError, ValueError):
+            _pc = 0.0
+        if _pn and _pc >= 0.6 and _pa in ("tease", "anticipation", "roleplay", "other") \
+                and not (is_group and not group_addressed):
+            # ⚠️ 群聊未点名时**禁用语用注释**：probe 容易把群友之间的「你/她/这事」
+            #    因此仅明确点名时使用语用注释。
+            pragmatic_hint = ((f"场景：{_sc}。" if _sc else "")
+                              + _pn
+                              + (f"（更自然的反应：{_st}）" if _st else ""))
+            print(f"[语用] {_pa} → {pragmatic_hint[:60]}")
+    understanding_card = preunderstanding.render_card(probe_meta) if u_ok else ""
+    if u_ready and get_llm_route() in ("私", "群"):
+        log_understanding_trace({
+            "t": time.time(),
+            "session": str(user_id),
+            "route": get_llm_route(),
+            "is_group": bool(is_group),
+            "group_addressed": bool(group_addressed) if is_group else True,
+            "query": query_text,
+            "history": history_text[-4000:],
+            "user_transcript": user_transcript[:4000],
+            "meta": preunderstanding.serialize_meta(probe_meta),
+            "card": understanding_card,
+        })
     # 术语语境确认：confirm:true 的命中做一次便宜 LLM 判断，剔除误触词条（词→意思守卫）
     denied_terms = ctx.get("denied_terms")
     # 条目级注入轨迹：build 时填"实际注入了哪些块/条目"，回复生成后再补称呼是否被用，
@@ -1939,18 +2143,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     if pragmatic_hint:
         injection_trace.setdefault("values", {})["pragmatic"] = pragmatic_hint[:200]
     # 历史注入（2026-11-19）：私聊默认走 assistant 原生轮次，不再逐条转述。
-    # 只去掉「历史转述」；用户当前消息里引用她的话仍由 annotate_quotes 改写。
     # 群聊保持原样（多发言人 + 转述），回退设 HISTORY_AS_ASSISTANT=0。
-    use_native_history = (not is_group) and history_as_assistant_enabled()
     history_turns = build_native_history_turns(user_id) if use_native_history else None
-    hist_for_injection, gen_user_msg = user_history_timed, user_msg
-    if use_native_history:
-        if self_speech.enabled():
-            gen_user_msg = await self_speech.annotate_quotes(user_msg, deepseek_client)
-        hist_for_injection = []
-    elif self_speech.enabled():
-        hist_for_injection, gen_user_msg = await self_speech.annotate_turn(
-            user_history_timed, user_msg, deepseek_client)
     if is_group:
         # annotate_turn 会把 `（回X）` 换成 `（转述）`；若它没启用/失败，这里再兜底去一次。
         hist_for_injection = _neutralize_group_history(hist_for_injection)
@@ -1977,10 +2171,15 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     show_sticker_action = can_suggest_sticker is None or can_suggest_sticker(
         str(_session_state.get("topic_since") or "")
     )
+    web_plan = None if u_ready else ((ctx.get("l3") or {}).get("web_search") if web_lookup.enabled() else None)
+    if clock_question or need_triggers.asks_calendar_year(current_authored) or history_question or reminder_req or song_request:
+        web_plan = None
+    web_local_facts = [] if web_plan and web_plan.mode == "if_missing" else None
     messages = build_message_list(
         gen_user_msg, fused_items, history_arg,
         history_turns=history_turns,
-        vision_desc=vision_desc, weather_city=weather_city, batch_summary=batch_summary,
+        vision_desc=vision_desc, weather_city=weather_city,
+        batch_summary="" if u_ready else batch_summary,
         preference_items=preference_items,
         core_stories=core_stories,
         session_context=session_context, query_hint=query_hint,
@@ -1997,7 +2196,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
         association_entities=ctx.get("association_entities"),
         association_use_ids=ctx.get("association_use_ids"),
         material_uses=ctx.get("material_uses"),
-        turn_understanding=getattr(ctx.get("context"), "understanding", None),
+        turn_understanding=None if u_ready else getattr(ctx.get("context"), "understanding", None),
+        understanding_card=understanding_card,
         wiki_context=wiki_context,
         is_group=is_group, group_address_note=group_address_note,
         group_thread_note=group_thread_note, name_budget=name_budget,
@@ -2005,16 +2205,29 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
         habit_hint=habit_hint, now_context=now_context, time_hint=time_hint,
         prefetch_context=prefetch_context, recall_context=recall_context,
         request_context=request_context, reminders_context=reminders_context,
-        state_stable=state_stable, state_dynamic=state_dynamic,
+        state_stable=state_stable, state_dynamic=state_dynamic, self_reference=self_reference,
         event_context=event_context,
         show_actions=show_actions, show_sticker_action=show_sticker_action,
         song_context=song_context, authored_text=current_authored,
+        web_local_facts=web_local_facts,
     )
+    if web_plan is not None:
+        if web_local_facts is not None:
+            injected_ids = injection_trace.get("items", {})
+            for use in ctx.get("material_uses") or ():
+                block = {"corpus": "corpus", "core_story": "core_stories", "preference": "preferences"}.get(use.source)
+                if block and use.fact and use.item_id in injected_ids.get(block, ()):
+                    web_local_facts.append(use.fact)
+        web_note = await aux_runtime.timed("联网搜索", web_lookup.retrieve(web_plan, web_local_facts or [], aux_client))
+        if web_note:
+            messages.insert(len(messages) - 1, {"role": "system", "content": web_note})
+            injection_trace.setdefault("blocks", []).append("web_search")
 
     # --- 🤖 调用大模型 ---
     if timed_user_transcript:
         messages[-1]["content"] = timed_user_transcript
-    reply = await generate_reply(messages)
+    aux_runtime.start_generation()
+    reply = await aux_runtime.timed("主回复生成", generate_reply(messages))
 
     # --- 🔁 复读机防护 ---
     # 模型会对情境相关句执着复读：自己上轮的话进短期记忆后，用户把同一抱怨又说一遍时，
@@ -2145,10 +2358,13 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     no_tag_reply, actions = extract_action_tags(
         reply, sticker_groups=sticker_group_names() if "[" in reply else ()
     )
-    if not is_group:
-        no_tag_reply, spoofed_song_receipt = strip_song_receipts(no_tag_reply)
+    spoofed_song_receipt = False
+    if is_group:
+        no_tag_reply, reply_index = extract_group_reply_tag(no_tag_reply)
+        if reply_index is not None:
+            actions["group_reply_index"] = reply_index
     else:
-        spoofed_song_receipt = False
+        no_tag_reply, spoofed_song_receipt = strip_song_receipts(no_tag_reply)
     if not show_sticker_action:
         actions["sticker"] = ""
     song_number = actions.pop("song", None)
@@ -2178,7 +2394,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     elif song_number is not None and not no_tag_reply and not is_group:
         no_tag_reply = ("这段没选好，你想听哪首呀？" if song_options
                         else "刚刚那句没回好，能再说一下吗？")
-    if spoofed_song_receipt and not actions.get("song"):
+    if spoofed_song_receipt and not actions.get("song") and not actions.get("voice"):
+        # 有 [[语音]] 时模型确实要用语音读正文，只剥掉冒充的回执标签即可。
         no_tag_reply = "刚才没发出录音。"
     if song_request and not song_options:
         offer = song_requests.read_song_offer(no_tag_reply, catalog)

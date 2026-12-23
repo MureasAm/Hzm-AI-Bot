@@ -1,28 +1,17 @@
-"""短期记忆读写，带进程内文件锁。**一个会话一个文件**（`user_memory/short_term/<id>.json`）。
+"""短期记忆按会话写入 user_memory/short_term/<id>.json。
 
-为什么按会话拆文件（2026-10-08）：
-- 原来全挤在 `short_term.json` 一个文件里 —— 每条消息都要**把全部会话读出来、整份写回去**，
-  写放大随用户数线性增长（实测已经 175 会话 / 223KB，还在涨）。
-- 单文件也不方便人工查看：谁的对话都糊在一起。
-- 拆开之后：一次读写只碰一个会话（O(1)）；**删某人的历史 = 删一个文件**。
-- 旧单文件首次运行会自动拆分，原件改名为 `.json.migrated` 留下（不删数据）。
-
-NoneBot 单进程运行，同一时刻可能有多条消息触发写入，
-用 threading.Lock 保证「读-改-写」原子化，防止并发互相覆盖。
-
-**长期记忆已于 2026-10-12 换血**：v1 的 `memory_manager.py`（自由文本卡）整个删除，
-长期记忆全部由 `memory_v2` 承担。这里只保留短期记忆 + `humanize_gap`（时长措辞，
-从 v1 搬来——它被 core/session_memory 共用）。
+首次访问时拆分旧单文件并保留原件。读改写共用进程内锁，避免并发覆盖。
+长期记忆由 memory_v2 维护；humanize_gap 供会话记忆与聊天主循环共用。
 """
 import datetime
-import json
-import os
 import re
 import threading
 import time
 from pathlib import Path
 
-from .constants import PROJECT_ROOT, MEMORY_FILE, MEMORY_DIR, SHORT_MEMORY_LINES
+from . import _storage
+from ._storage import archive_legacy_file as archive_legacy_file, read_session as _read_json
+from .constants import MEMORY_DIR, MEMORY_FILE, PROJECT_ROOT, SHORT_MEMORY_LINES
 
 
 def humanize_gap(seconds: float) -> str:
@@ -54,76 +43,20 @@ _migrated = False
 
 
 def _file_for(user_id: str) -> Path:
-    """某个会话的历史文件。id 只可能是 QQ 号/群号，仍然过滤一遍防路径穿越。"""
-    name = re.sub(r"[^\w.-]", "_", str(user_id))
-    return MEMORY_DIR / f"{name}.json"
-
-
-def _read_json(path: Path):
-    """读一个 JSON 文件；缺失/空/坏 → None（调用方决定怎么兜底）。"""
-    if not path.exists():
-        return None
-    try:
-        content = path.read_text(encoding="utf-8").strip()
-        return json.loads(content) if content else None
-    except (json.JSONDecodeError, OSError):
-        return None
+    return _storage.session_file(MEMORY_DIR, user_id)
 
 
 def _write_json(path: Path, data) -> None:
-    """写 JSON 文件（先写 .tmp 再 replace：避免写一半被读到半个文件）。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def archive_legacy_file(path: Path) -> Path:
-    """把"拆完的旧单文件"改名留档，返回归档路径。
-
-    ⚠️ **目标已存在时要换个名字，绝不能直接 rename**（2026-10-14 修）：
-    `Path.rename` 在 Windows 上目标存在会抛 `FileExistsError`，而"归档已经在了"恰恰是
-    **第二次及以后每次启动**的常态（第一次拆完就产生了 `.migrated`）。
-    于是 `.rename()` 每次抛、只打一句警告、**永远退回读旧单文件**——
-    `session.json` 的迁移从 2026-10-09 起就一直是这样失败的（每次启动刷一句警告）。
-    现在：目标占了就加时间戳另存，照样留档、不覆盖旧档、不丢数据。
-
-    `chatlog.py` / `session_memory.py` 的同类迁移都调它（同一份实现，别再各写一遍）。
-    """
-    target = path.with_suffix(path.suffix + ".migrated")
-    if target.exists():
-        target = target.with_name(f"{target.name}.{int(time.time())}")
-    path.rename(target)
-    return target
+    _storage.write_json(path, data, indent=1, temp_suffix=".json.tmp")
 
 
 def _ensure_migrated() -> None:
-    """把旧的单文件 short_term.json 拆成一人一个文件（只跑一次，拆完改名存档）。"""
     global _migrated
     if _migrated:
         return
     _migrated = True
-    if not MEMORY_FILE.exists():
-        return
-    data = _read_json(MEMORY_FILE)
-    if not isinstance(data, dict):
-        return
-    n = 0
     try:
-        for uid, hist in data.items():
-            # 老数据两种形态都要搬：行列表，或整个 key 存成一个字符串（更早的遗留形态）
-            if isinstance(hist, str):
-                hist = [hist] if hist.strip() else []
-            if not isinstance(hist, list) or not hist:
-                continue
-            f = _file_for(uid)
-            if f.exists():        # 已经拆过就别覆盖（防分几次迁移时丢新数据）
-                continue
-            _write_json(f, hist)
-            n += 1
-        archived = archive_legacy_file(MEMORY_FILE)
-        print(f"[记忆] 旧单文件已拆分：{n} 个会话 → {MEMORY_DIR}"
-              f"（原件存为 {archived.name}）")
+        _storage.split_sessions(MEMORY_FILE, MEMORY_DIR, list, _write_json, "记忆")
     except OSError as e:
         print(f"⚠️ 旧记忆拆分失败（会退回旧单文件读，不影响聊天）: {e}")
 
@@ -149,13 +82,7 @@ def load_short_memory() -> dict:
     聊天记录请用 `chatlog`，这里只在排查记忆问题时手动看一眼。
     """
     _ensure_migrated()
-    out = {}
-    if MEMORY_DIR.exists():
-        for f in MEMORY_DIR.glob("*.json"):
-            v = _read_json(f)
-            if isinstance(v, list) and v:
-                out[f.stem] = v
-    return out
+    return _storage.load_sessions(MEMORY_DIR, list)
 
 
 def _entry_text(item) -> str:
@@ -170,7 +97,7 @@ def _entry_text(item) -> str:
 
 
 def get_user_history(user_id: str) -> list:
-    """获取某用户的短期对话历史（最近 3 轮），一律返回字符串行。"""
+    """获取短期窗口内的对话历史，一律返回字符串行。"""
     raw = _load_raw_history(user_id)
     return [_entry_text(it) for it in raw]
 
@@ -204,7 +131,7 @@ def _day_label(t: float) -> str:
         return "昨天"
     if diff == 2:
         return "前天"
-    return day.strftime("%m-%d")
+    return day.strftime("%Y-%m-%d" if day.year != today.year else "%m-%d")
 
 
 def _timed_prefix(t) -> str:
@@ -328,13 +255,7 @@ def count_consecutive_requests(user_id: str, current_msg: str, max_look: int = 1
                                threshold: float = 0.6) -> int:
     """用户是不是在**连续第几次**要同一件事？返回"连上当前这条共几轮"（1 = 不是重复）。
 
-    为什么需要它（2026-10-04 从真实聊天记录里发现）：
-      她的招牌动作是「数遍数」（"第六遍""你今晚把'永远'用了三遍了"），
-      但那只能数**同一条消息内**的重复；**跨轮的连续索要她完全看不见**——
-      上下文只带最近 10 条，每轮她都当成"第一次被要"。
-      后果：同一条弧线里她换着理由挡了 5 轮，然后在第 12 轮突然松口
-      （3076669330 要"宝宝"、要语音那两段都是这样），
-      松口之后又失去"我从没答应过"的立场。
+    短期窗口之外连续表达的同一请求仍应累计次数，避免每轮都当成第一次。
 
     做法：拿当前消息和最近的历史里**用户侧**的每一条比（字符 bigram 重合），
           从最近往回数，连续相似的算一轮；一旦掉下阈值就停。

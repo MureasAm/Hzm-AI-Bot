@@ -158,6 +158,16 @@ class TestPromptContent:
         assert "照原文" in p and "别自己改" in p
         assert "10分钟" in p             # 真实踩坑例（改提示词时别把这条经验弄丢）
 
+    def test_prompt_distinguishes_public_post_from_private_dialogue(self):
+        """2026-12-17 翻车：「明天。。再见。。」→「明天再聊啦，灰泽满这会儿先不说了。」
+
+        动态是面向所有人的公开通知，输出是私聊里告诉绿冻；不能把原文当台词续写成对话。
+        2026-12-24 起用「粉丝视角理解公开动态 → 人设转私聊」框定，信息不足允许照抄或 NULL。
+        """
+        p = proactive.PROACTIVE_PROMPT
+        assert "粉丝的视角" in p and "公开动态" in p
+        assert "照抄原文" in p and "信息不足" in p
+
     def test_prompt_has_no_sample_sentences_to_copy(self):
         """prompt 里**不许再有"该说哪句话"的整句范例**——有就会被逐字抄。
 
@@ -182,7 +192,7 @@ class TestPromptContent:
         （我一度改成"不用复述、补一句反应"，用户否掉了。）
         """
         p = proactive.PROACTIVE_PROMPT
-        assert "私聊版" in p
+        assert "私聊里跟绿冻说话的口气" in p
         assert "不是对它的评论" in p
 
     def test_prompt_says_combine_text_and_image(self):
@@ -191,9 +201,14 @@ class TestPromptContent:
         assert "正文和配图一起看" in p
 
     def test_prompt_keeps_the_no_invention_rule(self):
-        """原文里没有的不许补——这条是原版就有的经验（"写稿"那例），改版时别弄丢。"""
+        """原文里没有的不许补——这条是原版就有的经验（"写稿"那例），改版时别弄丢。
+
+        2026-12-24 瘦身后由「信息不足可以原样照抄或不说，别硬编具体的事」承担；新踩坑是
+        「写完了…终于写完了…」被编成「《乌色月》的稿子」。
+        """
         p = proactive.PROACTIVE_PROMPT
-        assert "一个字也别补" in p and "写稿" in p
+        assert "一个字也别补" in p
+        assert "不知道她在说什么" in p
 
     def test_prompt_does_not_call_injected_time_an_invention(self):
         """⚠️ 反例：**"她提了时间"不等于"她编了时间"**。
@@ -669,3 +684,288 @@ class TestBroadcastProactive:
             bot, [1, 2], "B站18:00见", voice=True)
         assert calls == [] and stats["text"] == 2
         assert all(message.extract_plain_text() == "B站18:00见" for _, message in bot.sent)
+
+
+class TestPersonalization:
+    """主动发言按用户记忆里的称呼替换“你/绿冻”（2026-12-24）。"""
+
+    def test_replaces_recipient_pronouns(self):
+        assert proactive.personalize_message(
+            "灰泽满去睡了，你也早点睡吧", "小明") == "灰泽满去睡了，小明也早点睡吧"
+        assert proactive.personalize_message("绿冻快去睡觉吧", "小明") == "小明快去睡觉吧"
+        assert proactive.personalize_message("晚安呀，绿冻", "小明") == "晚安呀，小明"
+
+    def test_keeps_plural_and_falls_back_when_no_name(self):
+        assert proactive.personalize_message("你们早点睡", "小明") == "你们早点睡"
+        assert proactive.personalize_message("绿冻们晚安", "小明") == "绿冻们晚安"
+        assert proactive.personalize_message("你也早点睡", "") == "你也早点睡"
+
+    def test_single_pass_does_not_rewrite_name_itself(self):
+        assert proactive.personalize_message("你早点睡", "小你") == "小你早点睡"
+
+    def test_user_address_name_priority_and_address_terms(self, monkeypatch):
+        records = [
+            {"kind": "fact", "key": "address_terms", "value": "学长、机长", "status": "confirmed"},
+            {"kind": "fact", "key": "preferred_name", "value": "木槿", "status": "confirmed"},
+        ]
+        monkeypatch.setattr(core, "_MEMORY_V2_STORE",
+                            SimpleNamespace(usable_address_records=lambda uid: records))
+        assert core.user_address_name("1") == "木槿"
+
+        records = [{"kind": "fact", "key": "address_terms",
+                    "value": "学长、机长", "status": "confirmed"}]
+        assert core.user_address_name("1") == "学长"
+
+        monkeypatch.setattr(core, "_MEMORY_V2_STORE",
+                            SimpleNamespace(usable_address_records=lambda uid: []))
+        assert core.user_address_name("1") == ""
+
+    async def test_broadcast_personalizes_text_and_memory(self, monkeypatch):
+        recorded = []
+        monkeypatch.setattr(proactive, "user_address_name",
+                            lambda uid: {"1": "小明", "3": "绿冻"}.get(uid, ""))
+        monkeypatch.setattr(proactive, "append_bot_message",
+                            lambda uid, text: recorded.append((uid, text)))
+        bot = _FakeBot()
+        stats = await proactive.broadcast_proactive(
+            bot, [1, 2, 3], "灰泽满去睡了，你也早点睡吧")
+        assert stats["text"] == 3
+        sent = {uid: message.extract_plain_text() for uid, message in bot.sent}
+        assert sent["1"] == "灰泽满去睡了，小明也早点睡吧"
+        assert sent["2"] == "灰泽满去睡了，你也早点睡吧"
+        assert sent["3"] == "灰泽满去睡了，绿冻也早点睡吧"
+        assert dict(recorded) == sent
+
+    async def test_voice_synthesizes_each_personalized_text_once(self, monkeypatch):
+        from src.plugins.chatbot import voice
+
+        synth, sends = [], []
+
+        async def fake_synth(text):
+            synth.append(text)
+            return f"wav:{text}"
+
+        async def fake_send_file(bot, uid, is_private, wav):
+            sends.append((uid, wav))
+            return True
+
+        monkeypatch.setattr(proactive, "user_address_name",
+                            lambda uid: {"1": "小明", "2": "小红"}.get(uid, ""))
+        monkeypatch.setattr(voice, "synthesize_voice", fake_synth)
+        monkeypatch.setattr(voice, "send_voice_file", fake_send_file)
+        monkeypatch.setattr(proactive, "append_bot_message", lambda *a: None)
+        bot = _FakeBot()
+        stats = await proactive.broadcast_proactive(
+            bot, [1, 2, 3], "你也早点睡", voice=True)
+        assert stats["voice"] == 3
+        assert len(synth) == 3 and len(set(synth)) == 3
+        assert set(synth) == {"小明也早点睡", "小红也早点睡", "你也早点睡"}
+        assert dict(sends) == {"1": "wav:小明也早点睡", "2": "wav:小红也早点睡",
+                               "3": "wav:你也早点睡"}
+
+
+class _StageClient:
+    """判官 / 理解层 / 表达层三路分派：按 prompt 特征，不靠顺序。"""
+
+    def __init__(self, out="明天见啦", unclear=False):
+        self.calls = []
+        self.out, self.unclear = out, unclear
+        self.chat = self
+        self.completions = self
+
+    async def create(self, **kwargs):
+        prompt = kwargs["messages"][-1]["content"]
+        self.calls.append(prompt)
+        if "够不够撑起" in prompt:
+            content = '{"enough": true}'
+        elif "摘录式理解" in prompt:
+            import json
+            content = json.dumps({
+                "type": "晚安告别", "subject": "灰泽满说明天见",
+                "points": [{"text": "灰泽满说明天见", "quote": "明天见"}],
+                "quotes": ["明天见"], "unknowns": [], "unclear": self.unclear,
+            }, ensure_ascii=False)
+        else:
+            content = self.out
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=content), finish_reason="stop")])
+
+
+class TestTwoStageCompose:
+    async def test_uses_understanding_then_expression(self, monkeypatch):
+        client = _StageClient(out="明天见啦")
+        monkeypatch.setattr(proactive, "_get_clients", lambda: (client, object()))
+        out = await compose_proactive("明天见", "B站")
+        assert out == "明天见啦"
+        assert isinstance(out, proactive.ProactiveText)
+        assert out.draft is not None
+        assert "主体：灰泽满说明天见" in out.draft.understanding
+        assert len(client.calls) == 3  # 判官 + 理解 + 表达
+        assert any("【粉丝的视角要点】" in c and "灰泽满说明天见" in c for c in client.calls)
+
+    async def test_unclear_understanding_skips_expression(self, monkeypatch):
+        client = _StageClient(unclear=True)
+        monkeypatch.setattr(proactive, "_get_clients", lambda: (client, object()))
+        assert await compose_proactive("写完了…终于写完了…", "B站") is None
+        # 判官 + AUX 理解 + REPLY 复核（AUX 判 unclear 时复核一次）；表达层没调
+        assert len(client.calls) == 3
+
+    async def test_understanding_uses_aux_by_default_and_reply_when_disabled(self, monkeypatch):
+        monkeypatch.setattr(proactive, "aux_clients_or", lambda fallback: ("aux_c", None))
+        monkeypatch.setattr(proactive, "aux_model", lambda main: "aux_m")
+        monkeypatch.setattr(proactive, "_generation_clients", lambda: ("reply_c", None))
+        monkeypatch.setattr(proactive, "_generation_model", lambda: "reply_m")
+        monkeypatch.setenv("PROACTIVE_UNDERSTAND_AUX", "1")
+        assert proactive._understanding_clients() == ("aux_c", "aux_m")
+        monkeypatch.setenv("PROACTIVE_UNDERSTAND_AUX", "0")
+        assert proactive._understanding_clients() == ("reply_c", "reply_m")
+
+    async def test_invalid_aux_understanding_falls_back_to_reply(self, monkeypatch):
+        class _Client:
+            def __init__(self, kind):
+                self.kind = kind
+                self.chat = self
+                self.completions = self
+
+            async def create(self, **kwargs):
+                prompt = kwargs["messages"][-1]["content"]
+                if "够不够撑起" in prompt:
+                    content = '{"enough": true}'
+                elif "摘录式理解" in prompt:
+                    content = ("not json" if self.kind == "aux"
+                               else '{"type":"生活分享","subject":"灰泽满说明天见","points":[],"quotes":[],"unknowns":[],"unclear":false}')
+                else:
+                    content = "明天见啦"
+                return SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content=content), finish_reason="stop")])
+
+        monkeypatch.setattr(proactive, "_get_clients", lambda: (_Client("aux"), object()))
+        monkeypatch.setattr(proactive, "_generation_clients", lambda: (_Client("reply"), None))
+        monkeypatch.setattr(proactive, "aux_clients_or", lambda fallback: (_Client("aux"), None))
+        monkeypatch.setattr(proactive, "aux_model", lambda main: "aux_m")
+        monkeypatch.setenv("PROACTIVE_UNDERSTAND_AUX", "1")
+        out = await compose_proactive("明天见", "B站")
+        assert out == "明天见啦"
+        assert out.draft is not None and "灰泽满说明天见" in out.draft.understanding
+
+
+class _FakeGenClient:
+    def __init__(self, delay=0.0, fail=False):
+        self.calls = 0
+        self.active = 0
+        self.max_active = 0
+        self.delay, self.fail = delay, fail
+        self.chat = self
+        self.completions = self
+
+    async def create(self, **kwargs):
+        self.calls += 1
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            if self.fail:
+                raise RuntimeError("llm down")
+            prompt = kwargs["messages"][-1]["content"]
+            card = ""
+            if "【你记得的关于这位绿冻的信息】" in prompt:
+                card = prompt.split("【你记得的关于这位绿冻的信息】", 1)[1].split("\n", 2)[1].strip()
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content=f"个性化:{card}"), finish_reason="stop")])
+        finally:
+            self.active -= 1
+
+
+class TestDraftMemoryBroadcast:
+    """有 draft 时：按唯一记忆卡逐人表达，无卡用户走基线，限并发+超时回退。"""
+
+    def _draft(self):
+        return proactive.ProactiveDraft(
+            content="今天发了个动态", source="B站", understanding="要点")
+
+    def _patch_common(self, monkeypatch, client):
+        monkeypatch.setattr(proactive, "_generation_clients", lambda: (client, None))
+        monkeypatch.setattr(proactive, "append_bot_message", lambda *a: None)
+        monkeypatch.setattr(proactive, "_record_delivery", lambda *a, **k: None)
+
+    async def test_card_users_get_generated_text_and_cards_are_deduped(self, monkeypatch):
+        cards = {"1": "称呼：小明", "2": "称呼：小明", "3": "称呼：小红"}
+        monkeypatch.setattr(proactive, "user_state_card", lambda uid: cards.get(str(uid), ""))
+        client = _FakeGenClient()
+        self._patch_common(monkeypatch, client)
+        bot = _FakeBot()
+        text = proactive.ProactiveText("基线文案", self._draft())
+        stats = await proactive.broadcast_proactive(bot, [1, 2, 3, 4], text)
+        assert stats["text"] == 4
+        sent = {uid: msg.extract_plain_text() for uid, msg in bot.sent}
+        assert sent["1"] == sent["2"] == "个性化:称呼：小明"
+        assert sent["3"] == "个性化:称呼：小红"
+        assert sent["4"] == "基线文案"
+        assert client.calls == 2, "同卡只调一次模型"
+
+    async def test_memory_concurrency_is_bounded(self, monkeypatch):
+        cards = {str(i): f"称呼：用户{i}" for i in range(1, 9)}
+        monkeypatch.setattr(proactive, "user_state_card", lambda uid: cards.get(str(uid), ""))
+        monkeypatch.setenv("PROACTIVE_MEMORY_CONCURRENCY", "2")
+        client = _FakeGenClient(delay=0.05)
+        self._patch_common(monkeypatch, client)
+        bot = _FakeBot()
+        await proactive.broadcast_proactive(
+            bot, list(range(1, 9)), proactive.ProactiveText("基线文案", self._draft()))
+        assert client.calls == 8
+        assert client.max_active <= 2
+
+    async def test_generation_failure_falls_back_to_base_text(self, monkeypatch):
+        monkeypatch.setattr(proactive, "user_state_card", lambda uid: "称呼：小明")
+        client = _FakeGenClient(fail=True)
+        self._patch_common(monkeypatch, client)
+        bot = _FakeBot()
+        stats = await proactive.broadcast_proactive(
+            bot, [1], proactive.ProactiveText("基线文案", self._draft()))
+        assert stats["text"] == 1
+        assert bot.sent[0][1].extract_plain_text() == "基线文案"
+
+    async def test_generation_timeout_falls_back_to_base_text(self, monkeypatch):
+        monkeypatch.setattr(proactive, "user_state_card", lambda uid: "称呼：小明")
+        monkeypatch.setenv("PROACTIVE_MEMORY_TIMEOUT", "0.1")
+        client = _FakeGenClient(delay=0.4)
+        self._patch_common(monkeypatch, client)
+        bot = _FakeBot()
+        await proactive.broadcast_proactive(
+            bot, [1], proactive.ProactiveText("基线文案", self._draft()))
+        assert bot.sent[0][1].extract_plain_text() == "基线文案"
+
+    async def test_voice_tts_is_serial_and_deduped(self, monkeypatch):
+        from src.plugins.chatbot import voice
+
+        cards = {"1": "卡甲", "2": "卡甲", "3": "卡乙"}
+        monkeypatch.setattr(proactive, "user_state_card", lambda uid: cards.get(str(uid), ""))
+        client = _FakeGenClient()
+        self._patch_common(monkeypatch, client)
+        synth, sends = [], []
+        active = {"n": 0, "max": 0}
+
+        async def fake_synth(text):
+            active["n"] += 1
+            active["max"] = max(active["max"], active["n"])
+            await asyncio.sleep(0.01)
+            synth.append(text)
+            active["n"] -= 1
+            return f"wav:{text}"
+
+        async def fake_send_file(bot, uid, is_private, wav):
+            sends.append((uid, wav))
+            return True
+
+        monkeypatch.setattr(voice, "synthesize_voice", fake_synth)
+        monkeypatch.setattr(voice, "send_voice_file", fake_send_file)
+        bot = _FakeBot()
+        stats = await proactive.broadcast_proactive(
+            bot, [1, 2, 3, 4], proactive.ProactiveText("基线文案", self._draft()), voice=True)
+        assert stats["voice"] == 4
+        assert active["max"] == 1, "TTS 必须串行"
+        assert len(synth) == 3, "基线 + 两张不同卡 = 3 段唯一文案"
+        wavs = dict(sends)
+        assert wavs["1"] == wavs["2"] and wavs["1"] != wavs["3"]
+        assert wavs["4"] == "wav:基线文案"

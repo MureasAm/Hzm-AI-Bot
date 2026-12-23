@@ -79,7 +79,8 @@ def test_state_card_has_stable_slots(tmp_path):
     p = tmp_path / "state.json"
     p.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     store = memory_v2.ShadowMemoryStore(state_file=p)
-    card = store.build_state_card("u")
+    assert "兴趣" not in store.build_state_card("u")
+    card = store.build_state_card("u", query="戒备心和东野圭吾")
     assert "本名：胡洋" in card
     assert "网名：千纸鸢" in card
     assert "称呼：学长、机长" in card
@@ -131,10 +132,12 @@ def test_state_card_includes_family_habits_and_recent(tmp_path):
     p = tmp_path / "state.json"
     p.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     store = memory_v2.ShadowMemoryStore(state_file=p)
-    card = store.build_state_card("u", now=datetime(2026, 11, 19, 10))
+    query = "妹妹和跑操，游戏和打扫卫生"
+    card = store.build_state_card("u", now=datetime(2026, 11, 17, 11), query=query)
     assert "家人：有个妹妹在读高中" in card
     assert "习惯：他每天早上" in card
-    assert "近况：今天买的新游戏开服了" in card
+    assert "近况：2026-11-17说的「今天买的新游戏开服了」" in card
+    assert "游戏" not in store.build_state_card("u", now=datetime(2026, 11, 19, 10), query=query)
     assert "打扫卫生" not in card
 
 

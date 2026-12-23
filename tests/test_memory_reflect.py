@@ -54,7 +54,7 @@ def test_habit_without_frequency_rejected():
 def test_preference_nickname_maps_to_preferred_name():
     item, why = mr.candidate_to_item({
         "kind": "preference", "key": "user_call_me_wenbao",
-        "value": "用户要求灰泽满称呼自己为“温宝”（早期曾叫“小温”）"})
+        "value": "用户要求灰泽满称呼自己为“温宝”（早期曾叫“纸鸢”）"})
     assert why == ""
     assert item["kind"] == "fact" and item["key"] == "preferred_name"
     assert item["value"] == "温宝"

@@ -101,11 +101,26 @@ def test_no_date_is_not_fabricated(tmp_path, monkeypatch):
 
 def test_retrieve_by_entity(tmp_path, monkeypatch):
     _seed(tmp_path, monkeypatch)
-    em.add_events("u1", [_event()])
+    event = em.add_events("u1", [_event()])[0]
     async def run():
         return await em.retrieve("u1", "我家猫今天拆家了", entities=["猫"])
     got = asyncio.run(run())
     assert len(got) == 1 and "猫" in got[0]["what"]
+
+    em._save(em._vectors_file("u1"), {"items": {event["id"]: {"vec": [1.0]}}})
+    calls = []
+
+    async def embed(client, query):
+        calls.append(query)
+        return [1.0]
+
+    monkeypatch.setattr(em, "embed_query", embed)
+    query = "我家猫今天拆家了"
+    for shared in ((query, [1.0]), ("别的查询", [1.0]), None):
+        found = asyncio.run(em.retrieve("u1", query, entities=["猫"], zhipu_client=object(),
+                                        query_embedding=shared))
+        assert found[0]["id"] == event["id"]
+    assert calls == [query, query]
 
 
 def test_parse_payload_includes_events():

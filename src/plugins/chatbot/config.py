@@ -5,6 +5,9 @@
 API 客户端工厂（_get_clients / _get_model_name）也在此，core / routing 共用，
 避免 core ↔ routing 循环依赖。
 """
+import asyncio
+from . import aux_runtime
+import random
 import contextvars
 import json
 import os
@@ -12,6 +15,7 @@ import re
 import time
 import urllib.request
 
+import httpx
 from nonebot import get_driver
 from openai import (
     AsyncOpenAI, RateLimitError, APIConnectionError, APITimeoutError,
@@ -19,9 +23,9 @@ from openai import (
 )
 
 from .constants import (
-    VISION_MODEL, PUSH_INTERVAL, BILI_INTERVAL, WEATHER_BASE_URL,
+    VISION_MODEL, VISION_EXTRA_PARAMS, PUSH_INTERVAL, BILI_INTERVAL, WEATHER_BASE_URL,
     DEEPSEEK_BASE_URL, ZHIPU_BASE_URL, DEFAULT_MODEL, PROJECT_ROOT, LLM_TIMEOUT_SEC,
-    MODEL_EXTRA_PARAMS,
+    MODEL_EXTRA_PARAMS, MODEL_PARAM_DROPS,
 )
 
 
@@ -45,6 +49,14 @@ def get_flag(name: str, default: str = "0") -> str:
     if value is None:
         value = get_config(name.lower())
     return default if value is None else str(value)
+
+
+def _budget_sec(name: str, default: float) -> float:
+    """读秒数预算（`AUX_POOL_BUDGET_SEC` 这类），坏值/缺省回落到默认。"""
+    try:
+        return float(get_flag(name, str(default)))
+    except (TypeError, ValueError):
+        return float(default)
 
 
 # ==================== API 客户端（惰性初始化） ====================
@@ -72,7 +84,7 @@ def _current_proxy_fingerprint() -> str:
 def _invalidate_clients_if_proxy_changed() -> bool:
     """系统代理变了就清空客户端缓存；返回是否重建。"""
     global _proxy_fingerprint_seen, _clients_cache, _aux_clients_cache
-    global _reply_clients_cache, _vision_client_cache
+    global _reply_clients_cache, _vision_client_cache, _understanding_clients_cache
     fp = _current_proxy_fingerprint()
     if _proxy_fingerprint_seen is None:
         _proxy_fingerprint_seen = fp
@@ -84,6 +96,7 @@ def _invalidate_clients_if_proxy_changed() -> bool:
     _aux_clients_cache = None
     _reply_clients_cache = None
     _vision_client_cache = None
+    _understanding_clients_cache = None
     print(f"[代理] 系统代理已变化，重建 LLM 客户端（{fp or '直连'}）")
     return True
 
@@ -120,6 +133,14 @@ _CHAIN_FAIL_MIN_ATTEMPTS = int(os.environ.get("LLM_CHAIN_FAIL_MIN_ATTEMPTS", "5"
 _CHAIN_PERMANENT_SEC = float(os.environ.get("LLM_CHAIN_PERMANENT_SEC", "600") or 600)
 _CHAIN_TIMEOUT_FAILS = int(os.environ.get("LLM_CHAIN_TIMEOUT_FAILS", "2") or 2)
 _CHAIN_SHAPE_FAILS = int(os.environ.get("LLM_CHAIN_SHAPE_FAILS", "2") or 2)
+
+# 池内每个模型独立计时，备用端点共享另一段预算。
+_AUX_POOL_BUDGET_SEC = 50.0
+_AUX_FALLBACK_BUDGET_SEC = 30.0
+# 主回复模型池（与辅助池同机制，预算/并发单独配置）
+_REPLY_POOL_BUDGET_SEC = 50.0
+_REPLY_FALLBACK_BUDGET_SEC = 30.0
+_reply_pool_slots = aux_runtime.PoolSlots()
 
 
 _REASONING_TAG = r"</?think(?:ing)?[ \t]*>"
@@ -167,7 +188,7 @@ def _bad_shape_reason(resp) -> str:
     return ""
 
 
-def _mk_client(api_key, base_url, max_retries=0):
+def _mk_client(api_key, base_url, max_retries=0, timeout=None):
     """建一个对话客户端——**参数全仓只有这一处**，因为有两个反直觉的默认值要改：
 
     - `max_retries=0`：SDK 默认自己重试 2 次。**我们的链就是重试机制**，
@@ -180,7 +201,28 @@ def _mk_client(api_key, base_url, max_retries=0):
       （90s 是给正常长回复留的余量：真实主回复实测都在 30s 内。）
     """
     return AsyncOpenAI(api_key=api_key, base_url=base_url,
-                       max_retries=max_retries, timeout=LLM_TIMEOUT_SEC)
+                       max_retries=max_retries,
+                       timeout=LLM_TIMEOUT_SEC if timeout is None else timeout)
+
+
+def _drop_model_params(payload, model):
+    """去掉 `MODEL_PARAM_DROPS` 里该模型不能接受的参数（`reasoning_effort` / `extra_body.x`）。"""
+    drops = MODEL_PARAM_DROPS.get(model or "")
+    if not drops:
+        return payload
+    payload = dict(payload)
+    for path in drops:
+        if path == "reasoning_effort":
+            payload.pop("reasoning_effort", None)
+        elif path.startswith("extra_body."):
+            key = path.split(".", 1)[1]
+            body = dict(payload.get("extra_body") or {})
+            body.pop(key, None)
+            if body:
+                payload["extra_body"] = body
+            else:
+                payload.pop("extra_body", None)
+    return payload
 
 
 # **这一轮到底是哪一层答的**（整条标签，形如 `gemini-3.1-flash-lite（linkapi.ai）`）。
@@ -210,9 +252,29 @@ class _ChainCompletions:
     401/403/404、model_not_found 这类永久错误立即打开；超时/200 空正文 2 次就打开。
     打开后冷却 60s（网络/限流）或 180s（其它），冷却结束只放**一个**半开探测请求；
     探测成功彻底恢复，失败重新打开。
+
+    **辅助模型池**（2026-12-13）：`randomized=True` 且 `pool_size>0` 时，前 `pool_size` 层
+    是池内模型、后面是 `AUX_FALLBACK*`。池内按健康度排序、同站连接或鉴权失败直接跳到备用端点；
+    池内单模型上限与备用段总预算分别配置（`_AUX_POOL_BUDGET_SEC` / `_AUX_FALLBACK_BUDGET_SEC`）。
+    池段由 `asyncio.wait_for` 掐断的超时只降排序、**不打开线路**（那是我们等不及，不是它挂了）。
     """
 
-    def __init__(self, layers, cooldown=None):
+    def __init__(self, layers, cooldown=None, *, randomized=False,
+                 pool_size: int = 0, pool_budget=None, fallback_budget=None, vision_pool=False,
+                 total_limit=None, model_limit=None, slots=None, timeout_message=None):
+        self._vision_pool = vision_pool
+        self._slots = slots if slots is not None else aux_runtime.slots
+        self._timeout_message = timeout_message or (
+            "视觉模型池超时" if vision_pool else "辅助模型池超时")
+        self._latency = {}
+        if pool_size:
+            self._total_limit = max(1, int(
+                total_limit if total_limit is not None
+                else _budget_sec("AUX_MAX_CONCURRENCY", 4)))
+            self._model_limit = max(1, int(
+                model_limit if model_limit is not None
+                else _budget_sec("AUX_MODEL_MAX_CONCURRENCY", 2)))
+        self._randomized = randomized
         # [(client, model, label, extra_params?), ...]，第 0 层是主。
         # 三元组也收（`extra_params` 补 None）——测试和"没有特殊参数"的层都这么写。
         self._layers = [tuple(l) + (None,) * (4 - len(l)) if len(l) < 4 else tuple(l)
@@ -224,7 +286,17 @@ class _ChainCompletions:
         self._probe_pending: set[int] = set()  # 已打开、等冷却结束后做一次半开探测
         self._outcomes: dict[int, list[tuple[float, bool]]] = {}  # (时间, 成功?)
         self._consecutive: dict[int, int] = {}
+        # 本轮等待预算掐断的次数：只用来排序（慢的排后面），**不触发下线**。
+        # 与 `_consecutive`（真正的失败）分开，免得"我们等不及"把健康但慢的模型判死。
+        self._slow: dict[int, int] = {}
         self._last_i = 0             # 上次实际用的是第几层（用来打"降级 / 回到"那行日志）
+
+        # 辅助模型池（2026-12-13）：前 `pool_size` 层是池内模型（健康度优先、池内全部
+        # 试完才动后面的），其余层是 `AUX_FALLBACK*`。两段各有独立时间预算。
+        self._pool_size = max(0, min(int(pool_size or 0), len(self._layers)))
+        self._pool_budget = float(_AUX_POOL_BUDGET_SEC if pool_budget is None else pool_budget)
+        self._fallback_budget = float(
+            _AUX_FALLBACK_BUDGET_SEC if fallback_budget is None else fallback_budget)
 
     def _open(self, i: int, seconds: float) -> None:
         """把第 i 层打开一段时间；冷却结束后只允许一个请求做半开探测。"""
@@ -238,7 +310,7 @@ class _ChainCompletions:
             return "shape"
         if e is None:
             return "hard"
-        if isinstance(e, APITimeoutError):
+        if isinstance(e, (APITimeoutError, asyncio.TimeoutError)):
             return "timeout"           # 必须先于 APIConnectionError：它是子类
         if isinstance(e, (AuthenticationError, PermissionDeniedError, NotFoundError)):
             return "permanent"
@@ -286,10 +358,19 @@ class _ChainCompletions:
             return True
         return False
 
+    def _record_capped(self, i: int) -> None:
+        """本轮等待预算没等到（不是上游报错）：只降排序，**不打开线路**。
+
+        为什么要分开（2026-12-13）：8 秒上限曾把 glm（实测 6~13s）两轮就判成"挂了"，
+        冷却 180 秒里的半开探测又占满整池预算，健康但慢的模型反而永远排不上。
+        """
+        self._slow[i] = self._slow.get(i, 0) + 1
+
     def _record_success(self, i: int) -> None:
         """成功一次：清冷却、清连续失败；半开探测成功时彻底清空窗口。"""
         self._down_until.pop(i, None)
         self._consecutive[i] = 0
+        self._slow.pop(i, None)
         if i in self._probe_pending:
             self._probe_pending.discard(i)
             self._outcomes[i] = []
@@ -324,11 +405,109 @@ class _ChainCompletions:
         # 全都在探测中：退回最后一层，至少让请求有地方去（本轮不再重复探别的层）
         return [(order[-1], self._layers[order[-1]])]
 
+    def _alive(self, indexes):
+        """这些层里当前能试的（跳过冷却中/正在被别人探测的）。"""
+        now = time.monotonic()
+        out = []
+        for i in indexes:
+            if now < self._down_until.get(i, 0.0):
+                continue
+            if i in self._probe_pending and i in self._probing:
+                continue
+            out.append(i)
+        return out
+
+    def _pick_pool(self):
+        """辅助模型池的尝试顺序：先池内模型，再按配置顺序尝试备用端点。
+
+        池内顺序按健康度：真正失败过的、以及本轮预算掐断过的层排后面；
+        同等健康度之间保持随机（避免总打同一家）。返回 [(层号, 是否池内), ...]。
+        """
+        pool_n = self._pool_size
+        pool = self._alive(range(pool_n))
+        random.shuffle(pool)
+        # 健康度优先：失败计入 `_consecutive`，我们自己掐断的计入 `_slow`。
+        pool.sort(key=lambda i: self._consecutive.get(i, 0) + self._slow.get(i, 0))
+        plan = [(i, True) for i in pool]
+        plan += [(i, False) for i in self._alive(range(pool_n, len(self._layers)))]
+        if plan:
+            return plan
+        # 全在冷却：照 `_pick` 的老规矩先探冷却最早到期的那一个（池内优先）。
+        order = sorted(range(len(self._layers)),
+                       key=lambda i: self._down_until.get(i, 0.0))
+        for i in order:
+            if i not in self._probing:
+                return [(i, i < pool_n)]
+        return [(order[-1], order[-1] < pool_n)]
+
+    def _rank(self, i, active):
+        # 耗时分档，避免毫秒级差异固定选中同一模型。冷启动先试未采样的模型。
+        health = self._consecutive.get(i, 0) + self._slow.get(i, 0)
+        return health, active, int(self._latency.get(i, 0) / 2)
+
+    async def _call_backup(self, client, payload):
+        # 站点故障时多个任务可能同时降级，备用请求同样受并发上限约束。
+        model = payload["model"]
+        await self._slots.acquire(lambda: [model], lambda m: m, lambda m, n: n,
+                                  self._total_limit, self._model_limit)
+        started = time.monotonic()
+        try:
+            return await client.chat.completions.create(**payload)
+        finally:
+            self._slots.release(model)
+            aux_runtime.record_attempt(time.monotonic() - started)
+
     async def create(self, **kwargs):
         last_err = None
+        last_was_capped = False
         t0 = time.monotonic()
-        picked = self._pick()
-        for pos, (i, (client, model, label, extra)) in enumerate(picked):
+        if self._randomized and self._pool_size:
+            picked = self._pick_pool()
+        else:
+            picked = [(i, False) for i, _ in self._pick()]
+            if self._randomized:
+                random.shuffle(picked)      # 没有池/备用分界的旧随机模式
+        # 池阶段与备用阶段各有独立预算（只有随机池启用；顺序链保持原来的 90s SDK 超时）。
+        fallback_deadline = None
+        pool_failed_printed = False
+        for pos, (i, in_pool) in enumerate(picked):
+            if in_pool:
+                candidates = [idx for idx, pooled in picked[pos:] if pooled]
+                # 等待期间其他请求可能已触发冷却。仅保留仍可用的层；
+                # 全部冷却时沿用原有的单次探测逻辑。
+                def available():
+                    return self._alive(candidates) or [
+                        j for j in candidates if j not in self._probing][:1]
+
+                i = await self._slots.acquire(
+                    available, lambda j: self._layers[j][1], self._rank,
+                    self._total_limit, self._model_limit)
+                chosen = picked.index((i, True), pos)
+                picked[pos], picked[chosen] = picked[chosen], picked[pos]
+                started = time.monotonic()
+            (
+                client,
+                model,
+                label,
+                extra,
+            ) = self._layers[i]
+            attempt_timeout = None
+            if self._randomized:
+                if in_pool:
+                    attempt_timeout = self._pool_budget
+                else:
+                    if fallback_deadline is None:
+                        fallback_deadline = time.monotonic() + self._fallback_budget
+                        if self._pool_size and not pool_failed_printed:
+                            pool_failed_printed = True
+                            print(f"[模型池] 池内 {self._pool_size} 个模型均未成功"
+                                  f"（或仍在冷却），切到备用端点"
+                                  f"（独立 {self._fallback_budget:.0f}s 预算）")
+                    remaining = fallback_deadline - time.monotonic()
+                    left = sum(1 for _, p in picked[pos:] if not p) or 1
+                    if remaining <= 0:
+                        break
+                    attempt_timeout = remaining / left
             # 这一层已打开/等待半开探测：登记为"探测中"，防止并发请求同时撞它
             probing = (i in self._probe_pending
                        or time.monotonic() < self._down_until.get(i, 0.0))
@@ -340,34 +519,49 @@ class _ChainCompletions:
                 # 模型名覆盖成 None → 上游收到 `model=null` → 400 invalid_request_error，
                 # 而那条错误会被当成"主模型挂了"，白白降级。
                 payload = kwargs if model is None else {**kwargs, "model": model}
+                payload = _drop_model_params(payload, payload.get("model"))
+                if self._vision_pool:
+                    # 清掉调用方按旧 VISION_MODEL 填入的参数，按实际选中的模型重新取值。
+                    payload.pop("extra_body", None)
+                    payload.pop("reasoning_effort", None)
+                    payload.update(VISION_EXTRA_PARAMS.get(model, {}))
+                elif in_pool and model == "minimaxai/minimax-m3.1-flash":
+                    # 中转站对默认关闭思考参数返回 get_channel_failed。
+                    if payload.get("reasoning_effort") == "none":
+                        payload.pop("reasoning_effort")
+                    body = payload.get("extra_body") or {}
+                    if body.get("thinking") == {"type": "disabled"}:
+                        payload["extra_body"] = {k: v for k, v in body.items() if k != "thinking"}
+                        if not payload["extra_body"]:
+                            payload.pop("extra_body")
                 if extra:
                     # 这一层自己的参数（见 `constants.MODEL_EXTRA_PARAMS`）——**按层**盖，
                     # 不动别的层：换个模型可能就换一套"关思考"的写法。
                     payload = {**payload, "extra_body": {**(payload.get("extra_body") or {}), **extra}}
-                try:
+                if self._randomized:
+                    try:
+                        request = (self._call_backup(client, payload)
+                                   if self._pool_size and not in_pool
+                                   else client.chat.completions.create(**payload))
+                        resp = await asyncio.wait_for(request, attempt_timeout)
+                    except asyncio.TimeoutError as e:
+                        # **我们自己掐断的**（SDK 超时是 APITimeoutError，走下面的分支）：
+                        # 只说明"这轮没等到"，不是线路挂了 → 只影响下次排序，不下线。
+                        last_err = e
+                        last_was_capped = True
+                        self._record_capped(i)
+                        has_next = pos < len(picked) - 1
+                        if has_next:
+                            nxt = "本轮切到下一层"
+                        elif len(self._layers) > 1:
+                            nxt = "本轮没有可再试的层（其余在冷却）"
+                        else:
+                            nxt = "没有下一层了"
+                        print(f"⚠️ 模型 {label} 超时"
+                              f"（本轮预算 {attempt_timeout:.1f}s 内没等到）→ {nxt}")
+                        continue
+                else:
                     resp = await client.chat.completions.create(**payload)
-                except Exception as e:
-                    last_err = e
-                    # 失败只记一次；达到阈值才真正打开这一层（一次抖动不再下线一分钟）。
-                    # 本轮仍然立刻试下一层——否则这一轮就没回复了。
-                    opened = self._record_failure(i, e)
-                    has_next = pos < len(picked) - 1
-                    if has_next:
-                        nxt = "本轮切到下一层" + ("（该层已下线）" if opened else "（该层暂不下线）")
-                    elif len(self._layers) > 1:
-                        nxt = "本轮没有可再试的层（其余在冷却）"
-                    else:
-                        nxt = "没有下一层了"
-                    if isinstance(e, APITimeoutError):
-                        kind = "超时（等太久）"
-                    elif isinstance(e, RateLimitError):
-                        kind = "限流（慢一点，不是坏了）"
-                    elif isinstance(e, APIConnectionError):
-                        kind = "连不上（网络层，不是它坏了）"
-                    else:
-                        kind = type(e).__name__
-                    print(f"⚠️ 模型 {label} 调用失败（{kind}: {str(e)[:60]}）→ {nxt}")
-                    continue
                 # ⚠️ **HTTP 成功 ≠ 拿到能用的响应**（2026-10-14 真实撞到）：
                 # 上游偶发返回 `choices` 为空/null 的"200 响应"，链以前只认异常、把它当成功返回，
                 # 于是下游 `extract_chat_content` 才发现形状不对——**那时已经在链外了，不会再降级**，
@@ -382,25 +576,68 @@ class _ChainCompletions:
                     # 最后一层形状不对也照原样返回，让调用方报一句能看懂的错
                 else:
                     self._record_success(i)
+                    if in_pool:
+                        elapsed = time.monotonic() - started
+                        self._latency[i] = 0.7 * self._latency.get(i, elapsed) + 0.3 * elapsed
                 _SERVED_BY.set(label)                  # 记下"这轮是谁答的"（日志/账本都要用）
                 _LATENCY.set((id(resp), round((time.monotonic() - t0) * 1000)))
-                if i != self._last_i:
+                if not self._randomized and i != self._last_i:
                     # 降级和**回升**都报一句——不然"回到 gemini 了"在日志里看不出来
                     print(f"[模型] {'降级到' if i > self._last_i else '回到'}第 {i + 1} 层：{label}")
                     self._last_i = i
                 return resp
+            except Exception as e:
+                last_err = e
+                last_was_capped = False
+                # 失败只记一次；达到阈值才真正打开这一层（一次抖动不再下线一分钟）。
+                # 本轮仍然立刻试下一层——否则这一轮就没回复了。
+                opened = self._record_failure(i, e)
+                # 仅连接建立失败或密钥失效才跳过共用客户端。读超时、渠道错误仍逐模型重试。
+                unreachable = isinstance(e, APIConnectionError) and isinstance(
+                    e.__cause__, (httpx.ConnectError, httpx.ConnectTimeout))
+                if in_pool and (unreachable or isinstance(e, AuthenticationError)):
+                    picked[pos + 1:] = [
+                        (j, pooled) for j, pooled in picked[pos + 1:]
+                        if not pooled or self._layers[j][0] is not client
+                    ]
+                    print("[模型池] 连接或鉴权失败，本轮跳过同一客户端的其他模型")
+                has_next = pos < len(picked) - 1
+                if has_next:
+                    nxt = "本轮切到下一层" + ("（该层已下线）" if opened else "（该层暂不下线）")
+                elif len(self._layers) > 1:
+                    nxt = "本轮没有可再试的层（其余在冷却）"
+                else:
+                    nxt = "没有下一层了"
+                if isinstance(e, (APITimeoutError, asyncio.TimeoutError)):
+                    kind = "超时（等太久）"
+                elif isinstance(e, RateLimitError):
+                    kind = "限流（慢一点，不是坏了）"
+                elif isinstance(e, APIConnectionError):
+                    kind = "连不上（网络层，不是它坏了）"
+                else:
+                    kind = type(e).__name__
+                print(f"⚠️ 模型 {label} 调用失败（{kind}: {str(e)[:60]}）→ {nxt}")
+                continue
             finally:
+                if in_pool:
+                    self._slots.release(model)
+                    aux_runtime.record_attempt(time.monotonic() - started)
                 if probing:
                     self._probing.discard(i)
+        if self._randomized and (last_err is None or last_was_capped
+                                 or isinstance(last_err, asyncio.TimeoutError)):
+            # 池 + 备用都只是"没等到"，给调用方一句能看懂的结论（老日志格式）
+            raise asyncio.TimeoutError(self._timeout_message)
         raise last_err
 
 
 class _ClientProxy:
     """把 AsyncOpenAI 包一层，**只拦 chat.completions.create**；其它属性（embeddings…）原样透传。"""
 
-    def __init__(self, client, chain=None):
+    def __init__(self, client, chain=None, *, randomized=False, **chain_kwargs):
         self._client = client
-        self.chat = _ChatProxy(_ChainCompletions(chain or [(client, None, "主")]))
+        self.chat = _ChatProxy(_ChainCompletions(
+            chain or [(client, None, "主")], randomized=randomized, **chain_kwargs))
 
     def __getattr__(self, name):        # 没显式定义的一律透传（注意：只对"找不到的属性"生效）
         return getattr(self._client, name)
@@ -414,6 +651,26 @@ class _ChatProxy:
 # 最多认几个"另一个端点"（`FALLBACK1_*` / `FALLBACK2_*` / …）。
 # 3 够用：实测的链是 **linkapi → krill → deepseek 官方**，三个不同端点。
 _MAX_EXTRA_ENDPOINTS = 3
+# 异构端点模型池最多认几项（`REPLY_POOL1_*` …）
+_MAX_POOL_ENDPOINTS = 8
+
+
+def _pool_endpoints(global_config, prefix):
+    """读异构端点池：`{prefix}1_api_key/api_base/model`、`{prefix}2_*`…
+
+    与 `_more_endpoints` 的区别：这些是**并列**的池内候选（不是顺序兜底），
+    每一项各自建 client（端点/key 可以不同）；缺 key/model 的编号跳过。
+    """
+    out = []
+    for i in range(1, _MAX_POOL_ENDPOINTS + 1):
+        key = getattr(global_config, f"{prefix}{i}_api_key", None)
+        model = getattr(global_config, f"{prefix}{i}_model", None)
+        if not key or not model:
+            continue
+        base = getattr(global_config, f"{prefix}{i}_api_base", None) or DEEPSEEK_BASE_URL
+        host = str(base).split("//")[-1].split("/")[0]
+        out.append((key, base, model, f"{model}（{host}）"))
+    return out
 
 
 def _more_endpoints(global_config, prefix=""):
@@ -536,6 +793,13 @@ def aux_enabled() -> bool:
         return False
 
 
+def _pool_models(raw):
+    names = list(dict.fromkeys(m.strip() for m in raw.split(",") if m.strip()))
+    if raw and not names:
+        raise ValueError("AUX_MODEL_POOL 需要至少一个模型")
+    return names
+
+
 def _get_aux_clients():
     """辅助链的 (对话客户端, zhipu_client)。没配 `AUX_*` 时**直接返回主链**。"""
     global _aux_clients_cache
@@ -548,10 +812,29 @@ def _get_aux_clients():
     zhipu_api_key = getattr(_global_config, "zhipu_api_key", None)
     if not zhipu_api_key:
         raise ValueError("❌ 未检测到 ZHIPU_API_KEY")
+    # 配置池时只使用显式列出的模型，**池后**追加 AUX_FALLBACK1/2（2026-12-13 用户定）。
+    raw = getattr(_global_config, "aux_model_pool", "") or ""
+    names = _pool_models(raw)
+    fallback_budget = _budget_sec("AUX_FALLBACK_BUDGET_SEC", _AUX_FALLBACK_BUDGET_SEC)
+    if names:
+        client = _mk_client(_global_config.aux_api_key, _global_config.aux_api_base)
+        layers = [(client, m, m, MODEL_EXTRA_PARAMS.get(m)) for m in names]
+        # 池之后接备用端点：池全挂（或池内都在冷却）时还有 gemini → 官方 DeepSeek 兜底。
+        # 这一段在 `_ChainCompletions` 里走**独立预算**，不会被池阶段用掉。
+        if fallback_budget > 0:
+            for key, base, model, label in _more_endpoints(_global_config, "aux_"):
+                layers.append((_mk_client(key, base), model, label, MODEL_EXTRA_PARAMS.get(model)))
+    else:
+        layers = _chain_layers(_global_config, prefix="aux_")
     _aux_clients_cache = (
-        _ClientProxy(_mk_client(getattr(_global_config, "aux_api_key", None),
-                                getattr(_global_config, "aux_api_base", DEEPSEEK_BASE_URL)),
-                     _chain_layers(_global_config, prefix="aux_")),
+        _ClientProxy(
+            layers[0][0], layers,
+            randomized=bool(names),
+            pool_size=len(names) if names else 0,
+            # 预算每次建客户端时读一次（改 .env.prod 后重启生效）
+            pool_budget=_budget_sec("AUX_POOL_BUDGET_SEC", _AUX_POOL_BUDGET_SEC),
+            fallback_budget=fallback_budget,
+        ),
         _mk_client(zhipu_api_key, ZHIPU_BASE_URL),
     )
     return _aux_clients_cache
@@ -563,6 +846,8 @@ def aux_clients_or(fallback):
     `fallback` 传**调用方模块自己的 `_get_clients`**：没配 `AUX_*` 时走它，
     这样单测 monkeypatch 的仍是那个名字，测试的注入方式一行都不用改。
     """
+    if aux_enabled() and get_config("aux_model_pool"):
+        return _get_aux_clients()
     try:
         if aux_enabled():
             return _get_aux_clients()
@@ -592,13 +877,27 @@ _reply_clients_cache = None
 
 def reply_enabled() -> bool:
     try:
-        return bool(getattr(get_driver().config, "reply_api_key", None))
+        cfg = get_driver().config
+        return bool(getattr(cfg, "reply_api_key", None)
+                    or _pool_endpoints(cfg, "reply_pool"))
     except Exception:
         return False
 
 
+def _reply_pool_layers(global_config):
+    layers = []
+    for key, base, model, label in _pool_endpoints(global_config, "reply_pool"):
+        layers.append((_mk_client(key, base), model, label, MODEL_EXTRA_PARAMS.get(model)))
+    return layers
+
+
 def _get_reply_clients():
-    """主回复专用 (对话客户端, zhipu_client)；没配 `REPLY_*` 时回退主链。"""
+    """主回复专用 (对话客户端, zhipu_client)；没配 `REPLY_*` 时回退主链。
+
+    配了 `REPLY_POOL1_*`… 时走**模型池**：池内候选每次随机/按健康度排序挑，
+    池全挂或冷却后按顺序走 `REPLY_FALLBACK*`（与辅助模型池同一套机制）。
+    没配池时保持原来的顺序链。
+    """
     global _reply_clients_cache
     _invalidate_clients_if_proxy_changed()
     if _reply_clients_cache is not None:
@@ -608,9 +907,27 @@ def _get_reply_clients():
         return _reply_clients_cache
     _global_config = get_driver().config
     zhipu_api_key = getattr(_global_config, "zhipu_api_key", None)
-    layers = _chain_layers(_global_config, prefix="reply_")
+    pool_layers = _reply_pool_layers(_global_config)
+    if pool_layers:
+        layers = list(pool_layers)
+        for key, base, model, label in _more_endpoints(_global_config, "reply_"):
+            layers.append((_mk_client(key, base), model, label, MODEL_EXTRA_PARAMS.get(model)))
+        proxy = _ClientProxy(
+            layers[0][0], layers,
+            randomized=True,
+            pool_size=len(pool_layers),
+            pool_budget=_budget_sec("REPLY_POOL_BUDGET_SEC", _REPLY_POOL_BUDGET_SEC),
+            fallback_budget=_budget_sec("REPLY_FALLBACK_BUDGET_SEC", _REPLY_FALLBACK_BUDGET_SEC),
+            total_limit=_budget_sec("REPLY_MAX_CONCURRENCY", 4),
+            model_limit=_budget_sec("REPLY_MODEL_MAX_CONCURRENCY", 2),
+            slots=_reply_pool_slots,
+            timeout_message="主回复模型池超时",
+        )
+    else:
+        layers = _chain_layers(_global_config, prefix="reply_")
+        proxy = _ClientProxy(layers[0][0], layers)
     _reply_clients_cache = (
-        _ClientProxy(layers[0][0], layers),
+        proxy,
         _mk_client(zhipu_api_key, ZHIPU_BASE_URL) if zhipu_api_key else None,
     )
     return _reply_clients_cache
@@ -622,6 +939,48 @@ def _get_reply_model() -> str:
         return getattr(get_driver().config, "reply_model", None) or _get_model_name()
     except Exception:
         return _get_model_name()
+
+
+_understanding_clients_cache = None
+
+
+def _get_understanding_clients():
+    """理解前置专用链：GLM 优先，超时/失败降级到主回复链的 deepseek。
+
+    独立于主链/辅助链/回复链：只影响 U，不改其他调用的模型和兜底。
+    可用环境变量覆盖：
+      UNDERSTANDING_MODEL / UNDERSTANDING_API_KEY / UNDERSTANDING_API_BASE
+      UNDERSTANDING_FALLBACK_MODEL / UNDERSTANDING_FALLBACK_API_KEY / UNDERSTANDING_FALLBACK_API_BASE
+      UNDERSTANDING_PRIMARY_TIMEOUT_SEC（GLM 单次等待上限，默认 45 秒）
+    """
+    global _understanding_clients_cache
+    _invalidate_clients_if_proxy_changed()
+    if _understanding_clients_cache is not None:
+        return _understanding_clients_cache
+    cfg = get_driver().config
+    primary_key = (getattr(cfg, "understanding_api_key", None)
+                   or getattr(cfg, "openai_api_key", None) or "missing")
+    primary_base = (getattr(cfg, "understanding_api_base", None)
+                    or getattr(cfg, "openai_api_base", None) or DEEPSEEK_BASE_URL)
+    primary_model = (getattr(cfg, "understanding_model", None)
+                     or getattr(cfg, "openai_model", None) or "z-ai/glm-5.3-flash")
+    try:
+        primary_timeout = float(getattr(cfg, "understanding_primary_timeout_sec", None) or 45.0)
+    except (TypeError, ValueError):
+        primary_timeout = 45.0
+    layers = [(_mk_client(primary_key, primary_base, timeout=primary_timeout),
+               primary_model, primary_model, MODEL_EXTRA_PARAMS.get(primary_model))]
+    fallback_key = (getattr(cfg, "understanding_fallback_api_key", None)
+                    or getattr(cfg, "reply_api_key", None) or primary_key)
+    fallback_base = (getattr(cfg, "understanding_fallback_api_base", None)
+                     or getattr(cfg, "reply_api_base", None) or primary_base)
+    fallback_model = (getattr(cfg, "understanding_fallback_model", None)
+                      or getattr(cfg, "reply_model", None) or "deepseek-v4.1-flash")
+    if fallback_model and fallback_model != primary_model:
+        layers.append((_mk_client(fallback_key, fallback_base),
+                       fallback_model, fallback_model, MODEL_EXTRA_PARAMS.get(fallback_model)))
+    _understanding_clients_cache = _ClientProxy(layers[0][0], layers)
+    return _understanding_clients_cache
 
 
 def parse_json_block(content: str):
@@ -642,7 +1001,7 @@ def parse_json_block(content: str):
     return json.loads(text)
 
 
-def log_cache_usage(resp, tag: str) -> None:
+def log_cache_usage(resp, tag: str, *, served_by: str | None = None) -> None:
     """打一行 DeepSeek 缓存用量（命中/未命中/命中率 + 输出），并把这次调用记进账本。
 
     为什么要它（2026-10-09）：缓存命中是**按前缀**算的，只有打出来才能看见——
@@ -652,10 +1011,13 @@ def log_cache_usage(resp, tag: str) -> None:
     上游不返回这两个字段时静默跳过打印（不同模型/网关不一定有）——但**记账照记**
     （prompt/输出 是标准字段，分账不依赖缓存字段）。
     """
+    resp_id, ms = _LATENCY.get()
+    if resp_id == id(resp):
+        print(f"[性能] {tag} {served_by or _SERVED_BY.get() or getattr(resp, 'model', '')} {ms/1000:.2f}s")
     u = getattr(resp, "usage", None)
     if u is None:
         return
-    _record_usage(tag, resp)               # 记账**先做**：不依赖上游给不给缓存字段
+    _record_usage(tag, resp, served_by=served_by)  # 记账先做，不依赖缓存字段。
     pt = getattr(u, "prompt_tokens", 0) or 0
     out = getattr(u, "completion_tokens", 0) or 0
     # ⚠️ **缓存字段两套写法都要认**（2026-10-14 换模型后才撞到）：
@@ -676,7 +1038,7 @@ def log_cache_usage(resp, tag: str) -> None:
     model = str(getattr(resp, "model", "") or "")
     # **优先打整条层标签**（带端点）——光有模型名的话，三个端点挂着同名模型时分不出来。
     # 没有链信息时（单测里直接调）退回模型名。
-    who = _SERVED_BY.get() or model
+    who = served_by or _SERVED_BY.get() or model
     print(f"[缓存] {tag}{'·' + route if route else ''}{f' [{who}]' if who else ''}: "
           f"prompt={pt} 命中={hit if hit is not None else '—'} 未命中={miss} ({rate}) 输出={out}")
 
@@ -721,7 +1083,7 @@ def _cache_hit(u):
     return getattr(details, "cached_tokens", None) if details is not None else None
 
 
-def _record_usage(tag: str, resp) -> None:
+def _record_usage(tag: str, resp, *, served_by: str | None = None) -> None:
     """把一次调用的用量追加进账本。**失败静默**——记账绝不能影响聊天。
 
     `model` 取**响应自己回显的名字**（不是 `_get_model_name()`）——降级链跑起来之后，
@@ -739,7 +1101,7 @@ def _record_usage(tag: str, resp) -> None:
             "route": _ROUTE.get(),
             "model": str(getattr(resp, "model", "") or _get_model_name()),
             # 哪一层答的（带端点）。**model 分不出同名不同价的两个站**，靠这个分。
-            "layer": _SERVED_BY.get(),
+            "layer": served_by or _SERVED_BY.get(),
             "prompt": int(getattr(u, "prompt_tokens", 0) or 0),
             "hit": int(_cache_hit(u) or 0),
             "miss": int(getattr(u, "prompt_cache_miss_tokens", 0) or 0),
@@ -816,6 +1178,43 @@ def get_vision_model() -> str:
 _vision_client_cache = None
 
 
+def vision_pool_enabled():
+    return get_flag("VISION_USE_AUX_POOL").strip().lower() in ("1", "true", "yes", "on")
+
+
+def vision_pool_budget():
+    return _budget_sec("VISION_POOL_BUDGET_SEC", _AUX_POOL_BUDGET_SEC)
+
+
+def _vision_pool_names():
+    """视觉池名单：优先 `VISION_MODEL_POOL`（需多模态），没配时沿用 `AUX_MODEL_POOL`。
+
+    为什么要能拆开（2026-12-23）：辅助池会混入纯文本模型（如 glm-5.3-flash 图片请求会挂死），
+    视觉共用同一名单会抽到它们。
+    """
+    raw = get_config("vision_model_pool") or get_config("aux_model_pool", "")
+    return _pool_models(str(raw or ""))
+
+
+def _vision_backup():
+    """只允许显式开启的 Gemini 备用端点接收图片。"""
+    if get_flag("VISION_FALLBACK_TO_GEMINI").strip().lower() not in ("1", "true", "yes", "on"):
+        return None
+    budget = _budget_sec("AUX_FALLBACK_BUDGET_SEC", _AUX_FALLBACK_BUDGET_SEC)
+    model = get_config("aux_fallback1_model", "")
+    key = get_config("aux_fallback1_api_key")
+    base = get_config("aux_fallback1_api_base")
+    if budget > 0 and model.startswith("gemini-") and key and base:
+        return key, base, model, budget
+    return None
+
+
+def vision_pool_total_budget():
+    backup = _vision_backup()
+    return vision_pool_budget() * len(_vision_pool_names()) + (
+        backup[3] if backup else 0)
+
+
 def get_vision_client():
     """视觉模型客户端——**不走主对话的降级链**。
 
@@ -833,6 +1232,23 @@ def get_vision_client():
     global _vision_client_cache
     _invalidate_clients_if_proxy_changed()
     if _vision_client_cache is not None:
+        return _vision_client_cache
+    # 共享名单与端点，视觉独立计时、独立记录健康度，仅向显式开启的 Gemini 备用端点发送图片。
+    if vision_pool_enabled():
+        names = _vision_pool_names()
+        key, base = get_config("aux_api_key"), get_config("aux_api_base")
+        if not names or not key or not base:
+            raise ValueError("视觉池需要 AUX_MODEL_POOL、AUX_API_KEY 和 AUX_API_BASE")
+        client = _mk_client(key, base, max_retries=0)
+        layers = [(client, m, m) for m in names]
+        backup = _vision_backup()
+        if backup:
+            key, base, model, budget = backup
+            layers.append((_mk_client(key, base), model, model))
+        _vision_client_cache = _ClientProxy(
+            client, layers, randomized=True, pool_size=len(names),
+            pool_budget=vision_pool_budget(), vision_pool=True,
+            fallback_budget=budget if backup else 0)
         return _vision_client_cache
     model = get_vision_model()
     key = get_config("vision_api_key")

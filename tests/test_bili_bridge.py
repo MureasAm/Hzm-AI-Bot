@@ -373,7 +373,7 @@ class TestDynamicRetraction:
     """
 
     def _monitor(self, monkeypatch, dyn_id, state):
-        m = _make_monitor(uid="1298779265", state=state, _primed=True, _warned_no_sessdata=True)
+        m = _make_monitor(uid="1298779265", state=state, _live_primed=True, _dynamic_primed=True)
         monkeypatch.setattr(bb, "get_bili_sessdata", lambda: "SESSDATA=x")
         monkeypatch.setattr(bb, "_save_state", lambda s: None)
         monkeypatch.setattr(bb, "_download_image", lambda u: None)
@@ -477,7 +477,7 @@ class TestPrime:
         await m.poll_once(bot)
         # 首次只建基线，不推送
         assert pushed == []
-        assert m._primed is True  # 基线是实例标志
+        assert m._live_primed and m._dynamic_primed  # 基线是实例标志
         assert m.state["last_live_status"] is True
         assert m.state["last_dynamic_id"] == "new"
 
@@ -486,15 +486,15 @@ class TestPrime:
         assert pushed == []
 
     async def test_restart_does_not_push_downtime_events(self, monkeypatch):
-        """重启后（_primed 实例标志重置为 False）：停机期间已开播/发动态不推送。
+        """重启后（基线标志重置为 False）：停机期间已开播/发动态不推送。
 
         回归：此前 _primed 持久化在 state 文件，重启后不重新建基线，
         导致停机期间的开播/动态被当新事件推送。
         """
         m = _make_monitor(uid="1", sessdata="sess", state={
             "last_live_status": False, "last_dynamic_id": "old"})
-        # 模拟重启：实例 _primed 默认 False
-        assert m._primed is False
+        # 模拟重启：两个基线标志默认都为 False
+        assert not m._live_primed and not m._dynamic_primed
         pushed = []
 
         async def fake_push(bot, content, image_paths=None, record=True, voice=False):
@@ -519,8 +519,8 @@ class TestPrime:
         assert m.state["last_dynamic_id"] == "new"
 
     async def test_after_baseline_new_event_pushes(self, monkeypatch):
-        # _primed 是实例标志（进程内）；已建基线后，新动态才推送
-        m = _make_monitor(uid="1", sessdata="sess", _primed=True, state={
+        # 两路基线标志只在进程内有效；已建基线后，新动态才推送
+        m = _make_monitor(uid="1", _live_primed=True, _dynamic_primed=True, state={
             "last_live_status": False, "last_dynamic_id": "old"})
         pushed = []
 

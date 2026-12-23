@@ -79,3 +79,52 @@ class TestExtractFaceText:
     def test_first_face_wins(self):
         segs = [_Seg("face", {"id": "6"}), _Seg("face", {"id": "14"})]
         assert entry._extract_face_text(segs) == "害羞"
+
+
+@pytest.mark.parametrize("raw,pure", [
+    ("[表情：可怜]", True),
+    ("[表情：可怜]\n[表情：偷笑]", True),
+    ("🤭[表情：可怜]❤️", True),
+    ("🫠[表情：可怜]🇨🇳", True),
+    ("[表情：可怜]\n小满你爱吃什么？\n[表情：偷笑]", False),
+    ("[表情：可怜]小满你爱吃什么？[表情：偷笑]", False),
+    ("[表情：可怜\n小满你爱吃什么？]", False),
+])
+def test_only_complete_face_tokens_skip_retrieval(raw, pure):
+    from src.plugins.chatbot.session_memory import is_emoji_msg
+
+    assert is_emoji_msg(raw) is pure
+
+
+def test_emotion_description_with_a_request_keeps_its_topic():
+    from src.plugins.chatbot import core, reply_style
+
+    assert not reply_style.is_emotion_only_query("用户发了疑惑表情，询问灰泽满多高")
+    assert not reply_style.is_emotion_only_query("用户发问这个表情有什么用法")
+    assert core._face_aware_query("你多高？🤔", "用户发了个疑惑的表情") == "你多高？🤔"
+
+
+async def test_retrieval_reads_the_entire_mixed_batch_even_if_probe_only_described_a_face(monkeypatch):
+    from src.plugins.chatbot import core
+
+    raw = "[表情：可怜]\n今晚吃啥\n算了，你平时最爱点哪道菜？\n[表情：偷笑]"
+    seen = {}
+
+    async def classify(client, query, history, behaviors, **kwargs):
+        seen["raw"] = query
+        return {"behavior": "", "classification_ok": True}
+
+    async def embed(client, query):
+        seen["embedded"] = query
+        return [1.0]
+
+    async def materials(context, vector, client, **kwargs):
+        seen["materials"] = context.query
+        return {"corpus_items": [], "behavior_items": [], "preference_items": [{"id": "food"}]}
+
+    monkeypatch.setattr(core, "classify_l3", classify)
+    monkeypatch.setattr(core, "embed_query", embed)
+    monkeypatch.setattr(core, "retrieve_contextual_materials", materials)
+    result = await core.gather_retrieval(raw, "用户发了个偷笑的表情", "", None, None)
+    assert seen == {"raw": raw, "embedded": raw, "materials": raw}
+    assert result["preference_items"] == [{"id": "food"}]

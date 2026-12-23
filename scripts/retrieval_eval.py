@@ -21,7 +21,7 @@ phrase 相关的期望已从用例集里清掉——它恒为空，留着是假�
     {"must_not": [ids]}      禁止具体条目；可单独使用，也可与上述条件同时要求成立
     {"allowed": [ids]}       可为空；若有条目，只能来自所列范围，不自动要求命中
 facts 只汇总最终已确认并实际可用的事实材料，不含候选、预算丢弃项、行为风格例句或模型最终回复。
-corpus 若附有用途短注，事实检查仍只读取 extra.source_text 原材料。
+corpus 的事实检查读取实际送出的原文摘录 extra.evidence_text，完整记录仅供审计。
 understanding 独立检查共享本轮理解：focus 为主体枚举；*_contains 的必要短语组间 AND、组内 OR；
 *_empty:true 要求对应排除项/预设/第三人为空。只验证必要字段，不是完整语义证明，也不重复调用 L3。
 ⚠️ 别把"现在返回的东西"钉成 should —— 那是把现状当真理，是反过来的循环论证。
@@ -86,10 +86,9 @@ def _ids_of(items, is_dict_style: bool):
 
 
 def _text_of(item) -> str:
-    if getattr(item, "source", None) == "corpus":
-        extra = getattr(item, "extra", {})
-        if isinstance(extra, dict) and "source_text" in extra:
-            return str(extra["source_text"] or "")
+    # 只认预算后真正交给回复模型的正文。原始底稿及选择器 fact 仅供审计。
+    if getattr(item, "source", None) == "corpus" and "evidence_text" in item.extra:
+        return str(item.extra["evidence_text"] or "")
     return str((item.get("text") if isinstance(item, dict) else getattr(item, "text", "")) or "")
 
 

@@ -8,8 +8,9 @@
   不再推动态原文/链接**（2026-10-23 用户定）；转不出来/不适合时才发结构化原文通知。
 - **开播自动动态不推**（2026-11-07）：开播会生成一条 `DYNAMIC_TYPE_LIVE_RCMD`，
   正文为空、只有直播卡片；直播状态由 `_check_live` 单独播报，这类只记水位线。
-- **置顶周表**（2026-11-09）：置顶动态图集里的周表图换了（CDN 文件名哈希变）就推图；
-  「本周周表已更新」公告也当一个触发信号，同一张图只推一次。
+- **置顶周表静默同步**（2026-12-08 改定）：置顶动态图集里的周表图换了（CDN 文件名哈希变）
+  或出现「本周周表已更新」公告时，对新图 OCR 并写 `schedule.json`——**只更新注入数据，不推送**。
+  她自己的公告动态由普通动态链路照常发给好友（含配图）。
 - 动态优先 RSSHub，备用和置顶周表走**公共接口**（buvid3/4 + WBI 签名），**不需要 SESSDATA**（2026-10-31 实测）；
   该接口对匿名请求**间歇性返回 `code=0 + 空列表`**（2026-11-04 实测约一半请求为空），
   且 **WBI 签名键过期同样返回空列表**——两种空无法区分，所以空列表时 buvid 和 WBI
@@ -122,12 +123,6 @@ def _invalidate_bili_caches() -> None:
     _wbi_at = 0.0
 
 
-def _invalidate_buvid() -> None:
-    """只换 buvid；WBI key 是全局的，不需要跟着换。"""
-    global _buvid_at
-    _buvid_at = 0.0
-
-
 # SESSDATA 失效（-101）只提示一次——每轮轮询都打印一遍只会刷屏，
 # 而且公共接口本来就能用，这不是致命故障。
 _sessdata_warned = False
@@ -196,11 +191,10 @@ async def _fetch_dynamic_items(uid: str, attempts: int = 10) -> list:
             params = _wbi_sign({"host_mid": uid, "timezone_offset": -480,
                                 "features": "itemOpusStyle", "page": 1}, mixin)
             resp = await client.get(BILI_DYNAMIC_API, params=params, cookies=cookies)
-            need_new_buvid = False
             need_new_wbi = False
             if resp.status_code != 200:
                 last_err = f"HTTP {resp.status_code}"
-                need_new_buvid = need_new_wbi = resp.status_code in (412, 403)
+                need_new_wbi = resp.status_code in (412, 403)
             else:
                 try:
                     data = resp.json() or {}
@@ -208,25 +202,22 @@ async def _fetch_dynamic_items(uid: str, attempts: int = 10) -> list:
                     data = {}
                 if not data:
                     last_err = "响应不是可解析的 JSON（可能被 WAF 拦截）"
-                    need_new_buvid = need_new_wbi = True
+                    need_new_wbi = True
                 elif data.get("code") != 0:
                     last_err = f"code={data.get('code')} {data.get('message', '')}"
-                    need_new_buvid = need_new_wbi = data.get("code") in (-352, -403, -412)
+                    need_new_wbi = data.get("code") in (-352, -403, -412)
                 else:
                     items = (data.get("data") or {}).get("items") or []
                     if items:
                         _cache_dynamic_items(uid, items)
                         return items
                     last_err = "空列表"
-                    need_new_buvid = need_new_wbi = True
+                    need_new_wbi = True
             if i < attempts - 1:
                 if need_new_wbi:
                     _invalidate_bili_caches()
                     cookies = await _get_buvid()
                     mixin = await _get_wbi_mixin_key(cookies)
-                elif need_new_buvid:
-                    _invalidate_buvid()
-                    cookies = await _get_buvid()
                 # 递增退避，别把重试打成高频请求
                 await asyncio.sleep(0.4 + 0.3 * min(i, 4))
     # 公共接口被风控时用登录态兜底（SESSDATA 失效会自然抛错，被上层忽略）
@@ -273,7 +264,7 @@ async def fetch_latest_dynamic(uid: str, items: list | None = None) -> dict:
         items = await _fetch_dynamic_items(uid)
     item = max(items, key=lambda it: int(it.get("id_str") or it.get("id") or 0))
     text = _extract_dynamic_text(item)
-    emote_map = await _get_emote_map()
+    emote_map = await _get_emote_map() if "[" in text else {}
     # 动态自带的 emote 映射（若有）优先——UPOWER 定制贴纸往往在这提供 URL
     item_emotes = item.get("emote") or {}
     if item_emotes:
@@ -301,11 +292,13 @@ async def _download_image(url: str) -> Path:
     return await _bridge_common.download_image_to_tmp(url, "hzm_dyn")
 
 
-# ==================== 置顶周表 ====================
+# ==================== 置顶周表（静默同步，不推送） ====================
 # 灰泽满每周在**置顶动态的图集**里换一张周表（2026-11-09 实测：置顶项
 # `module_tag.text == "置顶"`，周表是 `major.opus.pics[3]`，882×1080，
 # 内容是 `SCHEDULE 11月9日-11月15日`）。换图 = 重新上传，CDN 文件名里的内容哈希会变，
 # 所以按文件名哈希比对，比“看发布时间”可靠（置顶帖是编辑更新，pub_ts 一直是首次发布）。
+# **2026-12-08 改定**：这条通道只负责把新周表 OCR 进 schedule.json（注入用的地面真值），
+# **不再主动推送**——她自己会发「周表已更新」的动态，普通动态链路会照常发给好友。
 _PINNED_TAG = "置顶"
 _DEFAULT_WEEK_PIC_INDEX = 3   # 实测槽位；布局变了会用视觉重新找
 _WEEK_PIC_MAX_TRIES = 6       # 视觉识别最多看几张，防止一次扫 12 张拖住轮询
@@ -316,8 +309,15 @@ def _pic_hash(url: str) -> str:
 
     同一个文件换 i0/i1 域名不该算“换了图”；重新上传会换文件名，那才是真变了。
     """
-    name = str(url or "").split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+    name = str(url or "").split("?")[0].rstrip("/").rsplit("/", 1)[-1].split("@", 1)[0]
     return name.rsplit(".", 1)[0]
+
+
+def _image_digest(path: Path) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
 
 
 def _find_pinned_item(items: list) -> dict | None:
@@ -355,10 +355,12 @@ async def fetch_pinned_dynamic(uid: str, items: list | None = None,
     }
 
 
-# 「本周周表已更新」这类公告。图片可能先换、公告可能晚到，两个信号都要认。
+# 「本周周表已更新」这类公告。图片可能先换、公告可能晚到，两个信号都要认
+# （公告只当“去同步数据”的触发信号，不再影响这条动态本身推不推）。
 _WEEK_TABLE_ANNOUNCE_RE = re.compile(
     r"(周表|时间表|日程表|直播安排).{0,16}(更新|更了|已更|换了|换新|上新)"
     r"|(更新|更了|已更|换了|换新|上新).{0,16}(周表|时间表|日程表|直播安排)"
+    r"|周(?:[（(]厕[）)])?表(?:[（(]纸[）)])?[\s🧻]*(?:已经|已)?送到"
 )
 
 
@@ -382,10 +384,11 @@ def _desc_looks_like_week_table(desc: str) -> bool:
 async def _image_is_week_table(url: str) -> bool | None:
     """让视觉模型看一眼是不是周表；失败返回 None（调用方按“不确定”处理）。"""
     try:
-        from .vision import describe_image
-        from .config import get_vision_client
+        from .vision import describe_image, DOWNLOAD_TIMEOUT
+        from .config import get_vision_client, vision_pool_enabled, vision_pool_total_budget
+        timeout = DOWNLOAD_TIMEOUT + vision_pool_total_budget() + 1 if vision_pool_enabled() else 15.0
         desc = await asyncio.wait_for(
-            describe_image(get_vision_client(), url), timeout=15.0)
+            describe_image(get_vision_client(), url), timeout=timeout)
     except Exception as e:
         print(f"⚠️ 周表视觉识别失败（跳过）: {type(e).__name__}")
         return None
@@ -417,6 +420,8 @@ def _resize_emote_if_large(path: Path, max_side: int = 200) -> Path:
 
 def _load_state() -> dict:
     return _bridge_common.load_state_file(BILI_STATE_FILE)
+
+
 def _save_state(state: dict) -> None:
     _bridge_common.save_state_file(BILI_STATE_FILE, state)
 # ==================== 文案生成 ====================
@@ -617,6 +622,7 @@ def _extract_dynamic_images(item: dict) -> list:
 class BiliMonitor:
     def __init__(self):
         self.uid = get_bili_uid()
+        self._rss_status = _rsshub.FeedStatus("B站")
         self.state = _load_state()
         # 基线是否已建（进程内标志，不持久化——每次启动都重新对齐，
         # 避免停机期间的动态/开播在重启后被当新事件推送）
@@ -624,15 +630,6 @@ class BiliMonitor:
         self._live_primed = False
         self._dynamic_primed = False
         self._next_pin_check = 0.0
-
-    @property
-    def _primed(self) -> bool:
-        """兼容旧测试/调用：两个基线都建好才算整体 primed。"""
-        return self._live_primed and self._dynamic_primed
-
-    @_primed.setter
-    def _primed(self, value: bool) -> None:
-        self._live_primed = self._dynamic_primed = bool(value)
 
     async def poll_once(self, bot, source=None) -> None:
         if not self.uid:
@@ -643,7 +640,7 @@ class BiliMonitor:
         if source == "live":
             if not self._live_primed:
                 await self._prime(source)
-            if self._live_primed:
+            else:
                 await self._check_live(bot)
         else:
             baseline = None if self._dynamic_primed else await self._prime(source)
@@ -747,10 +744,14 @@ class BiliMonitor:
         try:
             dyn = await _rsshub.fetch(self.uid, bili=True)
         except Exception as exc:
-            print(f"⚠️ B站 RSSHub 不可用（{type(exc).__name__}），回退原接口")
-            return await fetch_latest_dynamic(self.uid)
-        dyn["text"], dyn["emote_urls"], dyn["local_emotes"] = _parse_emotes(
-            dyn["text"], await _get_emote_map())
+            reason = self._rss_status.failure(exc)
+            try:
+                dyn = await fetch_latest_dynamic(self.uid)
+            except Exception as fallback_error:
+                raise RuntimeError(f"RSSHub（{reason}）和原接口均失败：{fallback_error}") from fallback_error
+            self._rss_status.fallback(reason, dyn)
+            return dyn
+        self._rss_status.success(dyn)
         dyn["rsshub"] = True
         return dyn
 
@@ -765,10 +766,10 @@ class BiliMonitor:
             return
         is_new = _bridge_common.is_newer_id(
             dyn["id"], self.state.get("last_dynamic_id", ""))
-        # 周表公告 = 一条新动态，正文说「本周周表已更新」。图片可能先换、公告晚到，
-        # 两个信号都要认；公告能接住时就不再推一条光有文字的动态。
+        MAX_IMG = 8
+        photos = (dyn.get("image_urls") or [])[:MAX_IMG]
+        # 周表公告/换图只用于**静默同步 schedule.json**；这条动态本身照常走下面的推送链路。
         is_week_announce = bool(is_new and is_week_table_announcement(dyn.get("text", "")))
-        week_handled = False
         try:
             # RSSHub 不保证包含置顶，也不提供可靠的置顶标记。旧接口回退时已有缓存。
             if dyn.get("rsshub") and (is_week_announce or time.monotonic() >= self._next_pin_check):
@@ -778,10 +779,10 @@ class BiliMonitor:
                 finally:
                     # 超时也记下次检查时间；新周表公告仍可立即刷新。
                     self._next_pin_check = time.monotonic() + 300
-            week_handled = await self._check_week_table(
-                bot, announcement=dyn if is_week_announce else None)
+            await self._check_week_table(
+                announcement=dyn if is_week_announce else None)
         except Exception as e:
-            print(f"⚠️ 周表检查失败（忽略）: {e}")
+            print(f"⚠️ 周表静默同步失败（忽略）: {e}")
         if not is_new:
             # 不是"更新"的动态：已推过的、或比她已发过的更旧（她撤回/置顶后
             # 接口的"最新"会退回旧动态，只判"和上一条不同"会把旧的又推一遍）
@@ -807,28 +808,26 @@ class BiliMonitor:
             _save_state(self.state)
             return
 
-        # 周表公告已经被「置顶周表图」那条推送接住 → 只记水位线，别再推一遍文字。
-        if is_week_announce and week_handled:
-            print("[B站] 周表公告已由置顶周表图接管，不再推文字动态")
-            self.state["last_dynamic_id"] = dyn["id"]
-            _save_state(self.state)
-            return
+        # 只给要推送的 RSS 动态解析表情。真配图优先时只清理占位符，不请求表情表。
+        if dyn.get("rsshub") and "[" in dyn["text"]:
+            emotes = {} if photos else await _get_emote_map()
+            dyn["text"], dyn["emote_urls"], dyn["local_emotes"] = _parse_emotes(dyn["text"], emotes)
 
         # B站表情在 QQ 无法内联变小（发出去就是一张独立大图），所以取舍：
         # 动态有真配图(照片) → 只发真配图(大)，跳过 emoji 装饰图，免得挤成一排大表情；
         # 纯 emoji 动态(无真配图) → 表情图压小(≤_EMOJI_MAX_SIDE)一起发，接近小贴纸观感。
-        MAX_IMG = 8
-        photos = (dyn.get("image_urls") or [])[:MAX_IMG]
         image_paths = []
         if photos:
             for u in photos:
                 try:
-                    image_paths.append(await _download_image(u))
+                    path = await _download_image(u)
                 except Exception as e:
                     print(f"⚠️ 配图下载失败（忽略，仍发文字）: {e}")
+                    continue
+                image_paths.append(path)
             if image_paths:
                 print(f"[B站] 图文动态：配图 {len(image_paths)} 张（emoji 表情跳过——QQ 无法内联小图）")
-            elif photos:
+            else:
                 print(f"[B站] 本有 {len(photos)} 张配图，但全部下载失败 → 本次只发文字")
         else:
             for p in (dyn.get("local_emotes") or [])[:MAX_IMG]:
@@ -861,7 +860,7 @@ class BiliMonitor:
         self.state["last_dynamic_id"] = dyn["id"]
         _save_state(self.state)
 
-    # ---- 置顶周表 ----
+    # ---- 置顶周表（静默同步 schedule.json，不推送） ----
 
     async def _discover_week_index(self, urls: list, candidates: list) -> int | None:
         """视觉识别哪一张是周表：先看候选槽位，再看其它图。
@@ -879,40 +878,39 @@ class BiliMonitor:
                 return i
         return None
 
-    async def _push_week_table(self, bot, url: str, pic_hash: str) -> bool:
-        """下载并推送周表图；同一个图只推一次（哈希去重）。返回是否已接手这条公告。"""
+    async def _sync_week_table_image(self, url: str, pic_hash: str) -> bool:
+        """下载新周表图 → OCR 写 schedule.json；同一张图只处理一次（哈希去重）。
+
+        **不推送**：她自己的「周表已更新」动态由普通动态链路发给好友，这里只管
+        把注入用的周表数据对齐到最新。识别失败只记日志、旧表保留，图仍记哈希
+        （否则会按 60s 轮询反复重试，把 OCR 打成高频请求）。
+        """
         if pic_hash and pic_hash == self.state.get("last_pushed_week_pic"):
             return True
         try:
             path = await _download_image(url)
         except Exception as e:
-            print(f"⚠️ 周表图下载失败（本轮不推）: {e}")
+            print(f"⚠️ 周表图下载失败（本轮跳过）: {e}")
             return False
-        # 2026-11-17：新周表图先 OCR 写 schedule.json，再生成主动发言——
-        # 这样本轮提示词里已经是最新周表，且运行中的 bot 下一轮就能用（清缓存，免重启）。
-        # 识别失败只记日志，旧表保留，图照常推送。
-        await auto_update_schedule(path)
-        said = None
-        try:
-            said = await compose_proactive("本周周表更新了", "B站",
-                                           image_paths=[path])
-        except Exception as e:
-            print(f"⚠️ 周表主动发言生成失败（只发通知）: {type(e).__name__}")
-        notice = ("灰泽满的周表更新了！\n\n本周直播安排都在这张图里：\n"
-                  f"https://space.bilibili.com/{self.uid}/dynamic")
-        await self._push(bot, said or notice, image_paths=[path],
-                         voice=bool(said), record=True)
+        digest = _image_digest(path)
+        if digest and digest == self.state.get("last_pushed_week_digest"):
+            self.state["last_pushed_week_pic"] = pic_hash
+            return True
+        if await auto_update_schedule(path):
+            print(f"[B站] 周表已换图 -> 已静默写入 schedule.json（{pic_hash[:10]}…）")
         self.state["last_pushed_week_pic"] = pic_hash
-        print(f"[B站] 周表已更新 -> 推送（{pic_hash[:10]}…）")
+        self.state["last_pushed_week_digest"] = digest
         return True
 
-    async def _check_week_table(self, bot, announcement: dict | None = None) -> bool:
-        """检查置顶动态里的周表图有没有换；返回 True = 这条公告已由周表推送接住。
+    async def _check_week_table(self, announcement: dict | None = None) -> bool:
+        """检查置顶动态里的周表图有没有换；换了就 OCR 写 schedule.json（静默）。
 
-        - 每周换图：置顶帖 id 不变、图集文件名哈希变 → 推变化的那张。
-        - 公告先到：正文出现「周表已更新」→ 推当前已知槽位的那张（哈希去重）。
+        返回 True = 这张周表现已同步（或无需再同步）。
+
+        - 每周换图：置顶帖 id 不变、图集文件名哈希变 → 对新图做一次同步。
+        - 公告先到：正文出现「周表已更新」→ 对当前已知槽位补一次同步（哈希去重）。
         - 别的图变了（月度大航海礼物/立绘）→ 不动，除非公告同时到。
-        - 第一次见到置顶帖：只建基线，不推（避免每次部署都把本周周表当“新”）。
+        - 第一次见到置顶帖：只建基线，不推也不 OCR（避免每次部署都覆盖手改的表）。
         """
         pinned = await fetch_pinned_dynamic(self.uid, use_network=False)
         if not pinned or not pinned.get("image_urls"):
@@ -970,11 +968,11 @@ class BiliMonitor:
         idx = self.state.get("week_pic_index") or 0
         if idx >= len(urls):
             return False
-        pushed = await self._push_week_table(bot, urls[idx], hashes[idx])
+        synced = await self._sync_week_table_image(urls[idx], hashes[idx])
         self.state["pinned_id"] = pinned["id"]
         self.state["pinned_pic_hashes"] = hashes
         _save_state(self.state)
-        return pushed
+        return synced
 
     def _format_dynamic_push(self, text: str) -> str:
         """动态推送模板：结构化通知（真实内容 + 个人空间链接）。
@@ -989,48 +987,27 @@ class BiliMonitor:
         space_url = f"https://space.bilibili.com/{self.uid}/dynamic"
         return f"灰泽满刚刚发了动态哦！\n\n动态内容：{content}\n\n{space_url}"
 
-    # ---- 私聊广播 ----
-
     async def _get_friends(self, bot) -> list:
-        """每次推送都拉最新好友列表（推送本就罕见，确保新加的好友立即能收到）。
-
-        旧版缓存 1 天，导致当天新加的好友收不到推送。
-        """
-        lst = await bot.get_friend_list()
-        friends = [{"user_id": f["user_id"]} for f in lst if f.get("user_id")]
-        ids = [f["user_id"] for f in friends]
-        print(f"[B站] 当前好友 {len(ids)} 人: {ids[:20]}{'…' if len(ids) > 20 else ''}")
-        self.state["friends"] = friends
-        self.state["friends_ts"] = time.time()
+        friends = await _bridge_common.refresh_friends(bot, self.state, "B站")
         _save_state(self.state)
         return friends
 
     async def _push(self, bot, content: str, image_paths: list | None = None,
-                    record: bool = True, voice: bool = False) -> None:
-        """私聊广播给全部好友（白名单非空则只发白名单）。
-
-        `voice=True`：TTS **只合成一次**，再按并发上限发给所有人；单好友失败不中断。
-        记忆写入也在 `broadcast_proactive` 里按发送成功逐人做。
-        """
+                    record: bool = True, voice: bool = False) -> bool:
         friends = await self._get_friends(bot)
-        whitelist = get_notify_whitelist()
-        targets = [f for f in friends
-                   if not whitelist or str(f.get("user_id")) in whitelist]
-        if not targets:
-            print("[B站] 无推送目标（好友为空或白名单过滤后为空）")
-            return
-        stats = await broadcast_proactive(
-            bot, [t["user_id"] for t in targets], content,
-            image_paths=image_paths, voice=voice, record=record)
-        mode = "语音/文字" if voice else "文字"
-        print(f"[B站] 已推送 {stats['voice'] + stats['text']}/{len(targets)} 位好友（{mode}）")
+        return await _bridge_common.push_to_friends(
+            bot, friends, content, source="B站", whitelist=get_notify_whitelist(),
+            broadcast=broadcast_proactive, image_paths=image_paths, record=record, voice=voice,
+        )
 
 
 # ==================== 启动注册 ====================
 
 async def _monitor_loop(monitor: BiliMonitor, source: str) -> None:
     live = source == "live"
-    interval = get_bili_interval() if live else max(120, get_bili_interval())
+    interval = get_bili_interval()
+    if not live:
+        interval = max(120, interval)
     print(f"[B站] {source} 监听启动: uid={monitor.uid}, 轮询间隔={interval}s")
     while True:
         try:

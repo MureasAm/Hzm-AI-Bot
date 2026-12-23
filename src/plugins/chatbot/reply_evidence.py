@@ -124,6 +124,29 @@ def _timestamp(value) -> float | None:
     return stamp if math.isfinite(stamp) else None
 
 
+def recent_replies(user_id: str, *, now: float | None = None) -> str:
+    """近一天已送达内容，仅扫当前用户的日志尾部，轮转时衔接上一份。"""
+    if not _PRIVATE_ID.fullmatch(str(user_id)) or not chatlog.chatlog_enabled():
+        return ""
+    end = time.time() if now is None else now
+    path = _evidence_file(str(user_id))
+    budget = 128 * 1024
+    try:
+        size = path.stat().st_size
+        paths = [path] if size >= budget else [path, *_archives(path)[:1]]
+    except OSError:
+        return ""
+    replies = []
+    for file in paths:
+        for row in _rows(file, budget):
+            stamp = _timestamp(row.get("t"))
+            if (stamp is not None and end - 86400 < stamp <= end
+                    and row.get("user_id") == str(user_id) and type(row.get("part_index")) is int
+                    and row.get("modality") in {"text", "voice"} and isinstance(row.get("text"), str)):
+                replies.append(row["text"])
+    return "\n".join(replies)
+
+
 def _archive_turns(user_id: str):
     path = _evidence_file(user_id)
     grouped: dict[str, dict[int, dict]] = {}

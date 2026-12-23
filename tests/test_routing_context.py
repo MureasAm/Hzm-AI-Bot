@@ -52,15 +52,19 @@ class _SequenceClient(_Client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('song_text', ['', '唱两句'])
-async def test_contextual_prompt_has_one_complete_output_contract(song_text):
+@pytest.mark.parametrize('search_enabled', [False, True])
+async def test_contextual_prompt_has_one_complete_output_contract(song_text, search_enabled, monkeypatch):
+    monkeypatch.setattr(routing.web_lookup, 'enabled', lambda: search_enabled)
     client = _Client('{"behavior":null,"same_request":null,"reminder":null,"task":"当前任务","scope":"conversation","song_request":null}')
     await routing.classify_l3(client, '当前原话', '前文', BEHAVIORS, context=CONTEXT, song_text=song_text)
     prompt = client.calls[0]['messages'][0]['content']
     assert prompt.count('【唯一输出合同】') == 1
     contract = json.loads(prompt.split('【唯一输出合同】\n', 1)[1].split('\n', 1)[0])
-    expected = {'behavior', 'same_request', 'reminder', 'task', 'scope', 'understanding'}
+    expected = {'behavior', 'same_request', 'reminder', 'task', 'scope', 'understanding', 'asks_personal_choice'}
     if song_text:
         expected.add('song_request')
+    if search_enabled:
+        expected.add('web_search')
     assert set(contract) == expected
     assert '只输出 JSON：{"behavior"' not in prompt
 
@@ -161,7 +165,7 @@ async def test_explicit_null_is_a_successful_no_behavior_decision():
     result = await routing.classify_l3(
         _Client('{"behavior": null}'), "你好", "", BEHAVIORS, context=CONTEXT,
     )
-    assert result == {**EMPTY, "classification_ok": True, "needs": [], "needs_ok": False, "task": "", "scope": "", "understanding": None, "understanding_ok": False}
+    assert result == {**EMPTY, "classification_ok": True, "needs": [], "needs_ok": False, "task": "", "scope": "", "understanding": None, "understanding_ok": False, "asks_personal_choice": False}
 
 
 @pytest.mark.asyncio
@@ -193,14 +197,14 @@ async def test_network_failure_marks_classification_unavailable():
     result = await routing.classify_l3(
         _Client(error=RuntimeError("offline")), "你好", "", BEHAVIORS, context=CONTEXT,
     )
-    assert result == {**EMPTY, "classification_ok": False, "needs": [], "needs_ok": False, "task": "", "scope": "", "understanding": None, "understanding_ok": False}
+    assert result == {**EMPTY, "classification_ok": False, "needs": [], "needs_ok": False, "task": "", "scope": "", "understanding": None, "understanding_ok": False, "asks_personal_choice": False}
 
 
 @pytest.mark.asyncio
 async def test_empty_input_marks_classification_unavailable():
     client = _Client('{"behavior": null}')
     result = await routing.classify_l3(client, "", "", BEHAVIORS, context=CONTEXT)
-    assert result == {**EMPTY, "classification_ok": False, "needs": [], "needs_ok": False, "task": "", "scope": "", "understanding": None, "understanding_ok": False}
+    assert result == {**EMPTY, "classification_ok": False, "needs": [], "needs_ok": False, "task": "", "scope": "", "understanding": None, "understanding_ok": False, "asks_personal_choice": False}
     assert client.calls == []
 
 
@@ -364,7 +368,7 @@ async def test_legacy_legendary_prefix_parsing_is_unchanged(monkeypatch):
 async def test_shared_semantic_guidance_reaches_each_contextual_decision(step, monkeypatch):
     guidance = retrieval_context.CONTEXT_GUIDANCE
     client = _Client('{"behavior": null}' if step == "classification" else
-                     ('是' if step == "legendary" else '{"keep": [1]}'))
+                     ('是' if step == "legendary" else '{"keep": ["C1"]}'))
     if step == "classification":
         result = await routing.classify_l3(
             client, "你好", "", BEHAVIORS, context=CONTEXT,
@@ -412,6 +416,19 @@ async def test_contextual_understanding_is_typed_and_prompt_binds_people_before_
     assert all(text in prompt for text in ('先绑定人物', '待核实前提', '不能当作既成事实',
                                          '只约束被排除的用途', '连续原文'))
     assert client.calls[0]['max_tokens'] >= 700 and len(client.calls) == 1
+
+
+@pytest.mark.parametrize('fields,opened', [
+    ({'asks_personal_choice': True}, True), ({'asks_personal_choice': False}, False),
+    ({'asks_personal_choice': 'true'}, False), ({'asks_personal_choice': 1}, False), ({}, False),
+])
+async def test_choice_catalog_flag_is_a_strict_optional_boolean_in_the_same_l3(fields, opened):
+    client = _Client(_understood_response(**fields))
+    result = await routing.classify_l3(client, '帮我挑杯喝的吧', '', BEHAVIORS, context=CONTEXT)
+    assert result['asks_personal_choice'] is opened
+    assert result['understanding_ok'] and result['classification_ok'] and result['needs_ok']
+    assert len(client.calls) == 1
+    assert 'asks_personal_choice' in client.calls[0]['messages'][0]['content']
 
 
 @pytest.mark.asyncio
@@ -492,3 +509,19 @@ def test_relation_requirements_live_in_behavior_data():
     rules = {row['name']: row for row in load_persona_rules()}
     for name in ('能嘴熟络同期是亲近', '被套话点名排名他人时端水'):
         assert rules[name]['requires_third_party'] is True
+
+
+async def test_web_search_plan_requires_valid_understanding_and_public_anchor(monkeypatch):
+    monkeypatch.setattr(routing.web_lookup, 'enabled', lambda: True)
+    payload = {
+        'behavior': None, 'task': '核对 Python 3.14.0 的发布日期', 'scope': 'general_task',
+        'understanding': {'focus': 'general', 'focus_text': 'Python 3.14.0', 'request': '核对发布日期',
+                          'exclusions': [], 'premises': [], 'third_parties': []},
+        'web_search': {'mode': 'verify', 'anchor': 'Python 3.14.0', 'query': 'Python 3.14.0 发布日期'},
+    }
+    query = '核对一下 Python 3.14.0 的发布日期'
+    result = await routing.classify_l3(_Client(json.dumps(payload)), query, '', [], context=CONTEXT)
+    assert result['web_search'].query == payload['web_search']['query']
+    payload['web_search']['anchor'] = 'python.org'
+    result = await routing.classify_l3(_Client(json.dumps(payload)), query, '', [], context=CONTEXT)
+    assert 'web_search' not in result

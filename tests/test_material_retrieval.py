@@ -10,8 +10,8 @@ from src.plugins.chatbot.retrieval_context import RetrievalContext
 
 
 class ChoosingClient:
-    def __init__(self, allowed):
-        self.allowed = allowed
+    def __init__(self, allowed_sources):
+        self.allowed = allowed_sources
         self.seen = []
         self.requests = []
         self.verifications = []
@@ -26,7 +26,7 @@ class ChoosingClient:
                 'checks': [{'index': row['index'], 'entailed': True, 'answers': True}
                            for row in payload['待核对事实']]})))], usage=None)
         self.seen.append(payload)
-        keep = [c['编号'] for c in payload['候选材料'] if (c['来源'], c['id']) in self.allowed]
+        keep = [c['编号'] for c in payload['候选材料'] if c['来源'] in self.allowed]
         evidence = [{'index': c['编号'], 'fact': c['内容'], 'quote': c['内容'], 'relation': 'direct'}
                     for c in payload['候选材料'] if c['编号'] in keep and c['来源'] == 'corpus']
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
@@ -59,7 +59,7 @@ async def test_keyword_hits_from_every_source_need_context_approval(pool):
 
 
 async def test_positive_context_keeps_only_approved_sources(pool):
-    client = ChoosingClient({('preference', 'animals'), ('term', '猫'), ('association', '书名')})
+    client = ChoosingClient({'preference', 'term', 'association'})
     result = await materials.retrieve_contextual_materials(RetrievalContext('你喜欢猫吗'), [1], client)
     assert [p['id'] for p in result['preference_items']] == ['animals']
     assert result['denied_terms'] == {'另一个词'}
@@ -80,7 +80,7 @@ async def test_failed_gate_cannot_promote_local_fallbacks(pool):
 
 
 async def test_explicit_entities_need_selection_before_wiki_lookup(pool):
-    client = ChoosingClient({('wiki', '初音未来')})
+    client = ChoosingClient({'wiki'})
     result = await materials.retrieve_contextual_materials(
         RetrievalContext('初音未来是谁', entities=('初音未来',)), [1], client)
     assert result['wiki_entities'] == ['初音未来']
@@ -90,7 +90,7 @@ async def test_proactive_materials_do_not_use_user_experience_criterion(pool, mo
     def unexpected(*args):
         raise AssertionError('proactive content is not a user query about her past')
     monkeypatch.setattr(materials, 'retrieve_corpus_candidates', unexpected)
-    client = ChoosingClient({('preference', 'animals')})
+    client = ChoosingClient({'preference'})
     result = await materials.retrieve_contextual_materials(
         RetrievalContext('她发布了猫的照片', is_user_msg=False), [1], client)
     assert result['preference_items'] and not result['corpus_items']
@@ -115,7 +115,7 @@ async def test_reference_resolution_can_supply_a_term_candidate(pool, monkeypatc
         return [{'keyword': '考', 'meaning': '上下文对应的圈内义项'}] if '考' in query else []
     monkeypatch.setattr(materials, 'term_candidates', terms)
     result = await materials.retrieve_contextual_materials(
-        RetrievalContext('那个词呢', resolved_text='用户追问考的意思'), [1], ChoosingClient({('term', '考')}))
+        RetrievalContext('那个词呢', resolved_text='用户追问考的意思'), [1], ChoosingClient({'term'}))
     assert '考' in seen[0]
     assert result['approved_terms'] == {'考'}
 
@@ -123,7 +123,7 @@ async def test_reference_resolution_can_supply_a_term_candidate(pool, monkeypatc
 async def test_corpus_batch_has_one_use_contract_and_the_shared_context(pool):
     context = RetrievalContext('那后来呢', history='用户在问她过去的那件事',
                                response_task='追问她本人的过往', response_scope='conversation')
-    client = ChoosingClient({('corpus', 'past')})
+    client = ChoosingClient({'corpus'})
     result = await materials.retrieve_contextual_materials(context, [1], client)
     request = next(request for request in client.requests
                    if {c['来源'] for c in json.loads(request['messages'][-1]['content']).get('候选材料', [])} == {'corpus'})
@@ -144,7 +144,7 @@ async def test_corpus_integration_cannot_authorize_bare_keep_without_fact_eviden
 
         async def create(self, **kwargs):
             self.calls += 1
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"keep":[1]}'))], usage=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"keep":["C1"]}'))], usage=None)
 
     client = MissingEvidenceClient()
     result = await materials.retrieve_contextual_materials(
@@ -156,7 +156,7 @@ async def test_corpus_integration_cannot_authorize_bare_keep_without_fact_eviden
 
 async def test_corpus_trace_keeps_only_public_source_evidence_and_attempt_counts(pool):
     context = RetrievalContext('用户私人暗号XYZ，只问你养过猫吗', needs=('corpus', 'preference'))
-    client = ChoosingClient({('corpus', 'past'), ('preference', 'animals')})
+    client = ChoosingClient({'corpus', 'preference'})
     result = await materials.retrieve_contextual_materials(context, [1], client)
     trace = result['selection_trace']
     assert trace['evidence'] == {'past': {'quote': '她过去养猫', 'relation': 'direct'}}
@@ -175,7 +175,7 @@ async def test_corpus_and_other_material_decisions_start_in_parallel(pool):
 
     class ParallelClient(ChoosingClient):
         def __init__(self):
-            super().__init__({('corpus', 'past'), ('preference', 'animals')})
+            super().__init__({'corpus', 'preference'})
             self.started = 0
 
         async def create(self, **kwargs):
@@ -194,7 +194,7 @@ async def test_corpus_and_other_material_decisions_start_in_parallel(pool):
 
 async def test_no_corpus_pool_needs_only_one_material_call(pool, monkeypatch):
     monkeypatch.setattr(materials, 'retrieve_corpus_candidates', lambda *args: [])
-    client = ChoosingClient({('preference', 'animals')})
+    client = ChoosingClient({'preference'})
     result = await materials.retrieve_contextual_materials(RetrievalContext('你喜欢猫吗'), [1], client)
     assert len(client.seen) == 1 and result['preference_items'] and not result['corpus_items']
 
@@ -222,7 +222,7 @@ async def test_failed_batch_does_not_authorize_itself_or_discard_the_successful_
             return await super().create(**kwargs)
 
     result = await materials.retrieve_contextual_materials(
-        RetrievalContext('看看相关材料'), [1], PartialFailureClient({('corpus', 'past'), ('preference', 'animals')}))
+        RetrievalContext('看看相关材料'), [1], PartialFailureClient({'corpus', 'preference'}))
     assert bool(result['corpus_items']) is (failed_batch != 'corpus')
     assert bool(result['preference_items']) is (failed_batch != 'materials')
     assert result['selection_trace']['available'] is False
@@ -238,7 +238,7 @@ async def test_verification_api_failure_only_closes_corpus_batch(pool):
             return await super().create(**kwargs)
 
     result = await materials.retrieve_contextual_materials(
-        RetrievalContext('你过去养过猫吗'), [1], FailedReviewClient({('corpus', 'past'), ('preference', 'animals')}))
+        RetrievalContext('你过去养过猫吗'), [1], FailedReviewClient({'corpus', 'preference'}))
     assert not result['corpus_items'] and result['preference_items']
     assert not result['selection_trace']['available']
     assert result['selection_trace']['batches'] == {'corpus': False, 'materials': True}
@@ -256,7 +256,7 @@ async def test_valid_negative_review_deletes_fact_without_degrading_other_materi
             return await super().create(**kwargs)
 
     result = await materials.retrieve_contextual_materials(
-        RetrievalContext('用户自己的新话题'), [1], RejectReviewClient({('corpus', 'past'), ('preference', 'animals')}))
+        RetrievalContext('用户自己的新话题'), [1], RejectReviewClient({'corpus', 'preference'}))
     assert not result['corpus_items'] and result['preference_items']
     assert result['selection_trace']['available']
     assert result['selection_trace']['verification'] == {'past': {'entailed': True, 'answers': False}}
@@ -264,8 +264,7 @@ async def test_valid_negative_review_deletes_fact_without_degrading_other_materi
 
 
 async def test_approved_material_uses_keep_verified_fact_and_distinct_source_purposes(pool):
-    client = ChoosingClient({('corpus', 'past'), ('core_story', 'story'), ('preference', 'animals'),
-                             ('term', '猫'), ('association', '书名')})
+    client = ChoosingClient({'corpus', 'core_story', 'preference', 'term', 'association'})
     result = await materials.retrieve_contextual_materials(RetrievalContext('说说你和猫的往事'), [1], client)
     uses = {(use.source, use.item_id): use for use in result['material_uses']}
     assert set(uses) == {('corpus', 'past'), ('core_story', 'story'), ('preference', 'animals'),
@@ -290,7 +289,7 @@ async def test_rejected_or_failed_review_never_leaves_material_use(pool):
             return await super().create(**kwargs)
 
     result = await materials.retrieve_contextual_materials(RetrievalContext('你养过猫吗'), [1],
-        RejectedCorpus({('corpus', 'past'), ('preference', 'animals')}))
+        RejectedCorpus({'corpus', 'preference'}))
     assert [(use.source, use.item_id) for use in result['material_uses']] == [('preference', 'animals')]
     empty = await materials.retrieve_contextual_materials(RetrievalContext('只改写这句话'), [1], ChoosingClient(set()))
     assert empty['material_uses'] == [] and empty['association_use_ids'] == []
@@ -301,7 +300,7 @@ async def test_association_use_ids_only_describe_groups_surviving_join_budget(po
     monkeypatch.setattr(materials, 'resolve_associations', lambda query, seeds: {
         'note': '长' * 301 if seeds[0] == '大段关系' else '作者写过这本书', 'entities': [], 'preference_ids': []})
     result = await materials.retrieve_contextual_materials(RetrievalContext('那本书呢'), [1],
-        ChoosingClient({('association', '大段关系'), ('association', '短关系')}))
+        ChoosingClient({'association'}))
     assert result['association_context'] == '作者写过这本书'
     assert result['association_use_ids'] == ['短关系']
 
@@ -322,7 +321,7 @@ async def test_correction_use_keeps_qualified_fact_without_rewriting_original_ma
             response.choices[0].message.content = json.dumps(payload)
             return response
 
-    client = CorrectionClient({('corpus', 'excuse')})
+    client = CorrectionClient({'corpus'})
     result = await materials.retrieve_contextual_materials(
         RetrievalContext('你以前喜欢的那位是不是班长'), [1], client)
     use, = result['material_uses']
@@ -336,7 +335,7 @@ async def test_wiki_and_fallback_behavior_also_return_only_their_approved_uses(p
     behavior = RetrievalItem('behavior', '短回应', 1, text='当前互动的语气参考')
     result = await materials.retrieve_contextual_materials(
         RetrievalContext('陌生作者是谁', entities=('陌生作者',)), [1],
-        ChoosingClient({('wiki', '陌生作者'), ('behavior', '短回应')}), behavior_candidate=behavior)
+        ChoosingClient({'wiki', 'behavior'}), behavior_candidate=behavior)
     assert {(use.source, use.item_id, use.purpose) for use in result['material_uses']} == {
         ('wiki', '陌生作者', 'background'), ('behavior', '短回应', 'interaction')}
 
@@ -350,7 +349,7 @@ async def test_association_budget_includes_actual_usage_note_and_skips_whole_ove
         'note': long_relation if seeds[0] == '长关系' else short_relation,
         'entities': [], 'preference_ids': []})
     result = await materials.retrieve_contextual_materials(RetrievalContext('这本书呢'), [1],
-        ChoosingClient({('association', '长关系'), ('association', '短关系')}))
+        ChoosingClient({'association'}))
     uses = [use for use in result['material_uses'] if use.source == 'association']
     notes = list(dict.fromkeys(render_material_use(use) for use in uses))
     rendered = '\n'.join([*notes, result['association_context']])
@@ -360,6 +359,6 @@ async def test_association_budget_includes_actual_usage_note_and_skips_whole_ove
     assert [use.item_id for use in uses] == ['短关系']
     monkeypatch.setattr(materials, 'match_entities', lambda *args: ['长关系'])
     empty = await materials.retrieve_contextual_materials(RetrievalContext('这本书呢'), [1],
-        ChoosingClient({('association', '长关系')}))
+        ChoosingClient({'association'}))
     assert empty['association_context'] == '' and empty['association_use_ids'] == []
     assert not [use for use in empty['material_uses'] if use.source == 'association']

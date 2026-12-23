@@ -2,7 +2,9 @@
 import asyncio
 
 from .corpus_judge import judge_enabled
+from .constants import EMBEDDING_MODEL, PREFERENCE_VECTOR_FILE
 from .persona import load_terms
+from .preference_index import rank_preferences
 from .material_usage import MaterialUse, render_material_use
 from .retrieval import (
     load_preferences, match_entities, resolve_associations, retrieve_corpus_candidates,
@@ -36,8 +38,19 @@ def _joined_relations(groups, budget=300, *, hit_ids=None):
     return "；".join(parts)
 
 
+def _preference_catalog(context, entries, direct_matches, query_vector):
+    """询问角色偏好或委托挑选时，保留直接命中，用已有问句向量补足四个名额。"""
+    if not (context.asks_personal_choice is True and context.is_user_msg and context.response_scope == "conversation"
+            and context.response_task and "preference" in (context.needs or ())):
+        return []
+    direct_ids = {str(item["id"]) for item in direct_matches}
+    return rank_preferences(entries, direct_ids, query_vector, limit=4 - len(direct_ids),
+                            path=PREFERENCE_VECTOR_FILE, model=EMBEDDING_MODEL)
+
+
 async def retrieve_contextual_materials(context: RetrievalContext, query_vector, client, *,
-                                        extra_preference_ids=None, behavior_candidate=None) -> dict:
+                                        extra_preference_ids=None, behavior_candidate=None,
+                                        include_wiki: bool = True) -> dict:
     """共用一份语境；corpus 专用事实判据与其余材料判定分批并行。"""
     # 向量看指代补全；词面同时保留原话，防辅助解释漏掉实体或圈内用词。
     lexical_query = "\n".join(dict.fromkeys(x for x in (context.raw_text, context.query) if x))
@@ -52,27 +65,33 @@ async def retrieve_contextual_materials(context: RetrievalContext, query_vector,
         preference_ids.extend(group.get("preference_ids") or [])
         if group.get("note"):
             groups.append(group)
-    preferences = retrieve_preferences(lexical_query, top_n=max(1, len(load_preferences())),
-                                       extra_ids=list(dict.fromkeys(preference_ids)))
+    entries = load_preferences()
+    direct_preferences = retrieve_preferences(lexical_query, top_n=max(1, len(entries)),
+                                              extra_ids=list(dict.fromkeys(preference_ids)))
+    catalog = _preference_catalog(context, entries, direct_preferences, query_vector)
     terms = term_candidates(lexical_query)
     known = {"灰泽满", "Hazel", "灰泽满Hazel"} | {
         str(t.get("keyword")) for t in load_terms() if t.get("keyword")}
     known.update(entity for group in groups for entity in group.get("entities") or [])
     wiki = list(dict.fromkeys(entity for entity in context.entities
-                             if 2 <= len(entity) <= 20 and entity not in known))
+                             if 2 <= len(entity) <= 20 and entity not in known)) if include_wiki else []
     candidates = [MaterialCandidate("corpus", item.item_id, item.text) for item in corpus]
     candidates += [MaterialCandidate("core_story", str(item["id"]), item["text"],
                                     {"category": item.get("category", "")}) for item in stories]
     candidates += [MaterialCandidate("preference", str(item["id"]), item["text"],
-                                    {"category": item.get("category", "")}) for item in preferences]
+                                    {"category": item.get("category", "")}) for item in direct_preferences]
     candidates += [MaterialCandidate("term", term["keyword"], "；".join(str(term.get(key) or "")
                    for key in ("meaning", "reaction", "usage")),
-                   {"category": term.get("category", ""),
+                   {"词条": term["keyword"], "category": term.get("category", ""),
                     "usage_triggers": term.get("usage_triggers", [])}) for term in terms]
-    candidates += [MaterialCandidate("association", group["id"], group["note"]) for group in groups]
+    candidates += [MaterialCandidate("association", group["id"], group["note"], {"实体": group["id"]})
+                   for group in groups]
     candidates += [MaterialCandidate("wiki", entity, entity) for entity in wiki]
     if behavior_candidate:
         candidates.append(MaterialCandidate("behavior", behavior_candidate.item_id, behavior_candidate.text))
+    # 语义补位与直接命中共享一次判定；只给入围卡的原文，保留同名类别与否定限定。
+    candidates += [MaterialCandidate("preference", str(item["id"]), item["text"],
+                   {"category": item["category"]}) for item in catalog]
     corpus_selection, material_selection = await asyncio.gather(
         select_materials(client, context, [item for item in candidates if item.source == "corpus"],
                          policy=_CORPUS_POLICY, require_evidence=True),
@@ -123,6 +142,9 @@ async def retrieve_contextual_materials(context: RetrievalContext, query_vector,
                               if source == "corpus"},
              "evidence": {item_id: {"quote": proof["quote"], "relation": proof["relation"]}
                           for (source, item_id), proof in selection.evidence.items() if source == "corpus"},
+             "preference_candidates": {"asks_personal_choice": context.asks_personal_choice,
+                                       "direct": [item["id"] for item in direct_preferences],
+                                       "catalog": [item["id"] for item in catalog]},
              "candidates": {}, "approved": {}}
     for candidate in candidates:
         trace["candidates"].setdefault(candidate.source, []).append(candidate.item_id)
@@ -130,7 +152,7 @@ async def retrieve_contextual_materials(context: RetrievalContext, query_vector,
             trace["approved"].setdefault(candidate.source, []).append(candidate.item_id)
     return {
         "corpus_items": [item for item in corpus if allowed("corpus", item.item_id)],
-        "preference_items": [item for item in preferences if allowed("preference", item["id"])],
+        "preference_items": [item for item in direct_preferences + catalog if allowed("preference", item["id"])],
         "core_stories": [item for item in stories if allowed("core_story", item["id"])],
         "behavior_items": ([behavior_candidate] if behavior_candidate and allowed("behavior", behavior_candidate.item_id) else []),
         "denied_terms": all_terms - approved_terms,

@@ -105,6 +105,28 @@ def test_song_candidate_gate_checks_the_actual_request_and_later_cancellation(
     assert song_requests.may_request_song(body, {}, previous) is should_classify
 
 
+@pytest.mark.parametrize('body,expected', [
+    ('来个小幸运', True),
+    ('小幸运来一个', True),
+    ('唱个小幸运', True),
+    ('来首安静', True),
+    ('这是什么东西', False),
+    ('我最近挺喜欢小幸运的', True),
+])
+def test_song_gate_recognizes_a_title_inside_a_natural_sentence(body, expected):
+    catalog = {title: Song(title, Path('clip.wav'), None) for title in ('小幸运', '安静', '东西', '你')}
+    assert song_requests.may_request_song(body, catalog, '唱就唱嘛，哼') is expected
+
+
+def test_song_classifier_title_backfilled_as_the_whole_sentence_still_resolves():
+    catalog = {'小幸运': Song('小幸运', Path('clip.wav'), Path('full.m4a'))}
+    note, options = song_requests.plan_song({'mode': 'clip', 'title': '来个小幸运'}, catalog, '')
+    assert options['1'].title == '小幸运'
+    assert '小幸运' in note and '没收录' not in note
+    other, no_options = song_requests.plan_song({'mode': 'other_part', 'title': '来个小幸运'}, catalog, '')
+    assert not no_options and '小幸运' in other and '没有可发编号' in other
+
+
 def test_action_block_lists_singing_only_where_the_chat_can_play_it():
     messages = core.build_message_list('嗨', [], [], show_actions=True,
                                        song_context='唱歌能力测试')
@@ -235,9 +257,9 @@ def _mock_song_turn(monkeypatch, text, catalog, song_request, reply, history=())
 
 
 @pytest.mark.parametrize('previous,mode,draft,expected_song', [
-    ('那我再来一首，这回换个简单的。',
+    ('怎么还带钻规则空子的。真拿你没办法，那最后再来一首，这回要是再猜不出来你可得老老实实去睡觉了啊。',
      'another', '听着啊。[[唱歌:1]]', True),
-    ('刚才格式不对，要我再发一段能听的录音吗？',
+    ('哎呀，发错格式了啦……等下，灰泽满重新给你发个能听的。',
      'clip', '听着啊。[[唱歌:1]]', True),
     ('那最后再来一首。', 'another', '想了想，还是不唱了。', False),
 ])
@@ -274,8 +296,8 @@ def test_short_agreement_needs_a_current_offer(text, previous, age):
 
 
 @pytest.mark.parametrize('draft,expected,has_song', [
-    ('测试文本甲。[唱歌片段]', '刚才没发出录音。', False),
-    ('[唱歌文件]测试文本乙。', '刚才没发出录音。', False),
+    ('哼，这次听好了啊。[唱歌片段]', '刚才没发出录音。', False),
+    ('[唱歌文件]好了，这回总该能听了吧。', '刚才没发出录音。', False),
     ('听着啊。[唱歌片段][[唱歌:1]]', '听着啊。', True),
     ('「[唱歌片段]」确实是文字。', '「[唱歌片段]」确实是文字。', False),
 ])
@@ -290,6 +312,21 @@ async def test_main_reply_validates_a_song_action_before_using_receipt_text(
 
     assert response == expected
     assert ('song' in response.actions) is has_song
+
+
+@pytest.mark.asyncio
+async def test_spoofed_receipt_is_only_stripped_when_the_reply_is_also_voiced(monkeypatch):
+    # 有 [[语音]] 时模型确实要把正文读出来，别拿“刚才没发出录音”覆盖这句话。
+    text = '给我唱两句'
+    catalog = {'小星星': Song('小星星', Path('song.wav'), None)}
+    _mock_song_turn(monkeypatch, text, catalog, {'mode': 'clip', 'title': ''},
+                    '[语音条] 晚安 [[语音]]')
+
+    response = await core.handle_chat('song-test', text, defer_memory=True, song_text=text)
+
+    assert response == '晚安'
+    assert response.actions.get('voice') is True
+    assert 'song' not in response.actions
 
 
 @pytest.mark.parametrize('reply,expected_song', [
@@ -451,26 +488,6 @@ async def test_two_turn_song_offer_uses_the_actual_delivery_and_real_history(
     assert len(played) == 1 and f'《{chosen}》' in played[0]['text']
 
 
-@pytest.mark.parametrize('body,expected', [
-    ('来个小幸运', True),
-    ('小幸运来一个', True),
-    ('唱个小幸运', True),
-    ('来首安静', True),
-    ('这是什么东西', False),
-    ('我最近挺喜欢小幸运的', True),
-])
-def test_song_gate_recognizes_a_title_inside_a_natural_sentence(body, expected):
-    catalog = {title: Song(title, Path('clip.wav'), None) for title in ('小幸运', '安静', '东西', '你')}
-    assert song_requests.may_request_song(body, catalog, '唱就唱嘛，哼') is expected
-
-
-def test_song_classifier_title_backfilled_as_the_whole_sentence_still_resolves():
-    catalog = {'小幸运': Song('小幸运', Path('clip.wav'), Path('full.m4a'))}
-    note, options = song_requests.plan_song({'mode': 'clip', 'title': '来个小幸运'}, catalog, '')
-    assert options['1'].title == '小幸运'
-    assert '小幸运' in note and '没收录' not in note
-    other, no_options = song_requests.plan_song({'mode': 'other_part', 'title': '来个小幸运'}, catalog, '')
-    assert not no_options and '小幸运' in other and '没有可发编号' in other
 
 def test_ordinal_never_switches_to_a_compatible_title_after_catalog_change():
     original = Song("Moon Light", Path("moon.wav"), None)

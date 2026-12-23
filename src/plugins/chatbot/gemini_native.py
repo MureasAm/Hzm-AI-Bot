@@ -132,7 +132,7 @@ class GeminiNativeClient:
 
     async def create(
         self, *, model, messages, temperature=None, max_tokens=None,
-        response_format=None, timeout=httpx.USE_CLIENT_DEFAULT, **_ignored,
+        response_format=None, timeout=httpx.USE_CLIENT_DEFAULT, google_search=False, **_ignored,
     ):
         # The relay's tested native route uses its default thinking settings
         # and does not accept the cross-provider frequency penalty.
@@ -141,6 +141,8 @@ class GeminiNativeClient:
             raise ValueError("Invalid Gemini model name")
         url = f"{self._base_url}/models/{model_id}:generateContent"
         body = _payload(messages, temperature, max_tokens, response_format)
+        if google_search:
+            body["tools"] = [{"googleSearch": {}}]
         try:
             response = await self._client.post(
                 url, json=body, headers={"x-goog-api-key": self._api_key}, timeout=timeout,
@@ -160,4 +162,9 @@ class GeminiNativeClient:
             native_response = response.json()
         except ValueError:
             native_response = None
-        return _completion(native_response, model)
+        result = _completion(native_response, model)
+        if google_search:
+            candidates = native_response.get("candidates") if isinstance(native_response, dict) else None
+            first = candidates[0] if isinstance(candidates, list) and candidates else None
+            result.grounding_metadata = first.get("groundingMetadata") if isinstance(first, dict) else None
+        return result

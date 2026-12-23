@@ -52,7 +52,7 @@ def test_explicit_recall_survives_recent_entity_mention(tmp_path, monkeypatch, e
 
 def test_contextual_recall_uses_recent_history_without_entity_exclusion(tmp_path, monkeypatch):
     event = _seed(tmp_path, monkeypatch)
-    client, prompts = _client('{"keep": [1]}')
+    client, prompts = _client('{"keep": ["C1"]}')
     query = "你还记得我收养猫那次吗"
     history = "用户：我的猫刚才睡着了\n灰泽满：睡得可香了"
     result = asyncio.run(em.retrieve(
@@ -83,7 +83,7 @@ def test_contextual_entity_hit_fails_closed_without_judge(tmp_path, monkeypatch)
 
 def test_contextual_ordinary_event_is_selected(tmp_path, monkeypatch):
     event = _seed(tmp_path, monkeypatch)
-    client, _ = _client('{"keep": [1]}')
+    client, _ = _client('{"keep": ["C1"]}')
     query = "我家猫今天拆家了"
     result = asyncio.run(em.retrieve(
         "u1", query, entities=["猫"], context=_context(query, topic="养猫"),
@@ -94,7 +94,7 @@ def test_contextual_ordinary_event_is_selected(tmp_path, monkeypatch):
 
 def test_contextual_resolved_reference_recalls_an_event(tmp_path, monkeypatch):
     event = _seed(tmp_path, monkeypatch)
-    client, prompts = _client('{"keep": [1]}')
+    client, prompts = _client('{"keep": ["C1"]}')
     query = "后来怎么样了"
     resolved = "之前我捡了小猫并收养的那次，后来怎么样了"
     result = asyncio.run(em.retrieve(
@@ -108,7 +108,7 @@ def test_contextual_resolved_reference_recalls_an_event(tmp_path, monkeypatch):
 def test_contextual_disputed_record_is_historical_without_persisting_flag(tmp_path, monkeypatch):
     event = _seed(tmp_path, monkeypatch, what="他出了车祸，现在住院", type="health",
                   entities=["车祸"], status="ongoing")
-    client, _ = _client('{"keep": [1], "disputed": [1]}')
+    client, _ = _client('{"keep": ["C1"], "disputed": ["C1"]}')
     query = "你记错了，我没有出车祸，住院的是朋友"
     result = asyncio.run(em.retrieve(
         "u1", query, context=_context(query, speech_act="correction", target="朋友"),
@@ -123,7 +123,7 @@ def test_contextual_disputed_record_is_historical_without_persisting_flag(tmp_pa
 def test_disputed_evidence_has_priority_when_output_limit_is_one(tmp_path, monkeypatch):
     first = _seed(tmp_path, monkeypatch, what="他家有一只成年猫")
     second = em.add_events("u1", [_event(what="他说猫在宠物医院", type="health")])[0]
-    client, _ = _client('{"keep": [1,2], "disputed": [2]}')
+    client, _ = _client('{"keep": ["C1","C2"], "disputed": ["C2"]}')
     query = "我家猫没去医院，你把别人的事记我头上了"
     result = asyncio.run(em.retrieve("u1", query, context=_context(query),
                                     entities=["猫"], limit=1, judge_client=client, judge_model="offline-test"))

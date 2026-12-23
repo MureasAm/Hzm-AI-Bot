@@ -732,7 +732,7 @@ class TestSynthesize:
         digest = hashlib.md5(text.encode("utf-8")).hexdigest()
         # tail-v2 = **旧上限**：分段合成（cut5+间隔）改了停顿和总长，旧音频不再等价，
         # 所以读缓存不能命中它，新产物要落到当前布局（v._CACHE_LAYOUT）里。
-        legacy = v.VOICE_CACHE_DIR / "v5-turbo" / "s1v3-e10" / "tail-v2" / f"voice_{digest}.wav"
+        legacy = v.VOICE_CACHE_DIR / "v5-turbo" / "tail-v2" / f"voice_{digest}.wav"
         legacy.parent.mkdir(parents=True)
         _write_wav(legacy, [("tone", 0.75), ("quiet", 0.05)])
         old_bytes = legacy.read_bytes()
@@ -747,7 +747,11 @@ class TestSynthesize:
         assert legacy.read_bytes() == old_bytes
 
     async def test_text_is_synthesized_in_segments_for_pauses(self, voice_env, monkeypatch):
-        """分段与片段间隔必须一起传给 TTS 服务。"""
+        """停顿的开关是「分段 + 片段间隔」，采样参数管不了它（2026-12-10 实测）。
+
+        回归点：谁把 text_split_method 改回 cut0，fragment_interval 就整个失效
+        ——线上成品每 10 秒的停顿会从 ~5 掉回 ~1.8。
+        """
         text = "灰泽满今天直播聊得特别开心，下次有空我们再一起好好玩呀。"
         box = _fake_httpx(monkeypatch, [_wav_bytes([("tone", 6.5)])])
 

@@ -1,5 +1,5 @@
 from src.plugins.chatbot import core
-from src.plugins.chatbot.material_usage import MaterialUse, render_material_use
+from src.plugins.chatbot.material_usage import MaterialUse
 from src.plugins.chatbot.retrieval import RetrievalItem, truncate_by_budget
 from src.plugins.chatbot.turn_understanding import parse_understanding
 import pytest
@@ -47,23 +47,50 @@ def test_association_usage_is_filtered_by_actual_relation_budget():
     assert 'KEPT_RELATION' in text and 'DROPPED_RELATION' not in text
 
 
-def test_corpus_usage_is_counted_before_budget_and_preserves_canonical_source():
-    item = RetrievalItem('corpus', 'old', 1, text='她过去参加过合唱排练。')
-    use = MaterialUse('corpus', 'old', 'past_example', fact='她曾参加排练', limits=('OLD_ONLY',))
+def test_corpus_source_slice_is_the_only_evidence_in_generation_and_budget():
+    item = RetrievalItem('corpus', 'old', 1, text='她过去参加过合唱排练。后来改去学画画了。')
+    use = MaterialUse('corpus', 'old', 'past_example', fact='她是职业歌手', quote='参加过合唱排练')
     annotated = core._corpus_with_uses([item], [use])[0]
-    assert annotated is not item and item.text == '她过去参加过合唱排练。'
+    assert annotated is not item
     assert annotated.extra['source_text'] == item.text
-    assert render_material_use(use) in annotated.text and item.text in annotated.text
-    assert truncate_by_budget([annotated], budget_chars=len(item.text) + 2) == []
-    assert truncate_by_budget([item], budget_chars=len(item.text) + 2) == [item]
-    messages = core.build_message_list('你以前参加过排练吗', [], [], material_uses=[use])
-    assert 'OLD_ONLY' not in '\n'.join(m['content'] for m in messages)
+    assert annotated.extra['evidence_text'] == '她过去参加过合唱排练。'
+    assert truncate_by_budget([annotated], budget_chars=len(annotated.text)) == [annotated]
+    assert truncate_by_budget([annotated], budget_chars=len(annotated.text) - 1) == []
+    messages = core.build_message_list('你以前参加过排练吗', [annotated], [], material_uses=[use])
+    block = next(m['content'] for m in messages if '她过去参加过合唱排练' in m['content'])
+    assert '【这是过去发生过的事】' in block
+    assert '相对时间从那时算' in block and '不表示已经实行' in block
+    assert all(word not in block for word in ('职业歌手', '画画', '材料用途', '允许事实'))
+
+
+@pytest.mark.parametrize('source,quote,expected', [
+    ('她因网络问题迟到，她另外聊到了熬夜看球。', '她因网络问题迟到', '她因网络问题迟到'),
+    ('朋友以为她上台唱了歌，其实她没上台。她后来聊过钢琴。',
+     '上台唱了歌', '朋友以为她上台唱了歌，其实她没上台。'),
+    ('朋友当时说自己去过马场。但后来承认只是在开玩笑。另一位同学有一辆车。',
+     '自己去过马场', '朋友当时说自己去过马场。但后来承认只是在开玩笑。'),
+    ('她曾约定去排练。第二天老师临时取消了。她另外提到新歌。',
+     '去排练。第二天老师临时取消了', '她曾约定去排练。第二天老师临时取消了。'),
+    ('她在以前直播时说还没搬家。明天要拿钥匙，可能再买张桌子。她最喜欢看电影。',
+     '明天要拿钥匙', '她在以前直播时说还没搬家。明天要拿钥匙，可能再买张桌子。'),
+])
+def test_selected_original_preserves_scope_and_omits_unrelated_details(source, quote, expected):
+    item = RetrievalItem('corpus', 'r', 1, text=source)
+    use = MaterialUse('corpus', 'r', 'answer', fact='有错误的内部摘要', quote=quote)
+    assert core._corpus_with_uses([item], [use])[0].extra['evidence_text'] == expected
+
+
+@pytest.mark.parametrize('quote', ['', '另一条的引文', '她说是的'])
+def test_missing_unmatched_or_ambiguous_quote_never_exposes_the_full_source(quote):
+    item = RetrievalItem('corpus', 'r', 1, text='她说是的。朋友装作她说是的。')
+    use = MaterialUse('corpus', 'r', 'answer', fact='她参加过。', quote=quote)
+    assert core._corpus_with_uses([item], [use]) == []
 
 
 def test_unapproved_usage_cannot_annotate_a_different_candidate():
     item = RetrievalItem('corpus', 'original', 1, text='原始事实')
     use = MaterialUse('corpus', 'other', 'correction', fact='另一个事实')
-    assert core._corpus_with_uses([item], [use]) == [item]
+    assert core._corpus_with_uses([item], [use]) == []
 
 
 def test_generation_receives_request_exclusions_and_unverified_premise():

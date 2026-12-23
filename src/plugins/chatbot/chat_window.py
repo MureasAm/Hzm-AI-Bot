@@ -31,11 +31,14 @@ from .group_gate import should_reply_in_group, _addressed_to_her
 from .chatlog import log_turn
 from .stickers import pick_sticker, log_event
 from .reply_style import (
-    split_reply, split_delay, clean_reply,
+    split_reply, split_delay, clean_reply, extract_group_reply_tag,
 )
 from .voice import should_voice, send_voice, voice_requested, _tts_text
 from .songs import send_song
-from .vision import describe_image_bytes, _read_image_bytes, image_kind
+from . import aux_runtime
+from . import preunderstanding
+from . import repeat_guard
+from .vision import describe_image_bytes, _read_image_bytes, image_kind, _normalize_image, _to_data_uri
 from .constants import (
     READ_WINDOW_MIN_SECONDS, READ_WINDOW_MAX_SECONDS, SPLIT_REPLY_ENABLED,
     GROUP_EVENT_COOLDOWN, STICKER_COOLDOWN_TURNS, STICKER_RECENT_KEEP, PROJECT_ROOT,
@@ -203,16 +206,10 @@ async def _get_sender_name(bot, group_id: str, user_id: str) -> str:
     return name
 
 
-async def _describe_image_src(bot, image_url: str, image_file: str) -> str:
-    """把图片源（url + NapCat file）解析成视觉描述。
-
-    URL 优先（带 eager 缓存）；URL 下载失败（gchat.qpic.cn rkey 过期等）时，
-    兜底读 NapCat 本地缓存文件——完全绕开 CDN 的 rkey 问题。
-    """
+async def _load_image_bytes_src(bot, image_url: str, image_file: str) -> bytes | None:
+    """把图片源（url + NapCat file）读成字节；失败返回 None。"""
     if not image_url and not image_file:
-        return ""
-    vision_client = get_vision_client()
-    # 1) URL 路径：优先 eager 缓存，否则现场下载
+        return None
     if image_url:
         data = _image_bytes_cache.get(image_url)
         if data is None:
@@ -223,26 +220,29 @@ async def _describe_image_src(bot, image_url: str, image_file: str) -> str:
                 print(f"⚠️ URL 下载失败（尝试本地缓存兜底）: {e}")
                 data = None
         if data:
-            desc = await describe_image_bytes(vision_client, data)
-            if desc:
-                return desc
-    # 2) file 兜底：NapCat 本地缓存文件（绕开 CDN rkey）
+            return data
     if image_file:
         try:
             info = await bot.get_image(file=image_file)
             local = (info or {}).get("file") or ""
             if local and Path(local).exists():
                 print(f"[视觉] 读本地缓存: {local}")
-                data = Path(local).read_bytes()
-                return await describe_image_bytes(vision_client, data)
+                return Path(local).read_bytes()
             u2 = (info or {}).get("url") or ""
             if u2 and u2 != image_url:
                 print(f"[视觉] file→url 兜底: {u2[:100]}")
-                data = await _read_image_bytes(u2)
-                return await describe_image_bytes(vision_client, data)
+                return await _read_image_bytes(u2)
         except Exception as e:
             print(f"⚠️ 图片 file 兜底失败: {e}")
-    return ""
+    return None
+
+
+async def _describe_image_src(bot, image_url: str, image_file: str) -> str:
+    """把图片源解析成视觉描述（旧看图链路；仅 PREUNDERSTANDING=0 时使用）。"""
+    data = await _load_image_bytes_src(bot, image_url, image_file)
+    if not data:
+        return ""
+    return await describe_image_bytes(get_vision_client(), data)
 
 
 def enqueue(target_id: str, sender_id: str, text: str,
@@ -259,6 +259,19 @@ def enqueue(target_id: str, sender_id: str, text: str,
     """
     if not text.strip() and not image_sources:
         return
+    if is_private:
+        # 只数对方自己写的正文，不把引用、卡片占位符或不同配图当成复读。
+        body = text if authored_text is None else authored_text
+        if repeat_guard.block_incoming(target_id, "" if image_sources else body, message_id):
+            win = _windows.get(target_id)
+            if win and win.is_private and repeat_guard.paused(target_id):
+                win.generation += 1
+                win.pending.clear()
+                win.pending_meta.clear()
+                if win.task:
+                    win.task.cancel()
+                _windows.pop(target_id, None)
+            return
     win = _windows.setdefault(target_id, _UserWindow(target_id))
     win.generation += 1
     gen = win.generation
@@ -300,6 +313,7 @@ async def _process(win: _UserWindow, gen: int) -> None:
             _windows.pop(win.target_id, None)  # 空闲清理
 
 
+@aux_runtime.track_turn(window=True)
 async def _flush(win: _UserWindow) -> None:
     """回复前统一"读图 + 归纳"（作为读整批的一部分），再生成并分批发送回复。"""
     if not win.pending:
@@ -314,6 +328,10 @@ async def _flush(win: _UserWindow) -> None:
     msgs = list(win.pending)
     # 与 msgs 对齐的元信息；测试里手工设置 pending 时没有 meta，用空 dict 兜底。
     metas = [win.pending_meta[i] if i < len(win.pending_meta) else {} for i in range(len(msgs))]
+    # 引用/转发取回可能乱序入队。按 QQ 时间及同秒的入口次序一起排正文、图片和元信息。
+    ordered = sorted(zip(msgs, metas), key=lambda pair: (pair[1].get("ts") or 0,
+                                                         pair[1].get("authored_order") or 0))
+    msgs, metas = zip(*ordered)
     turn_id = uuid4().hex if win.is_private else ""
     # 语音可能在下一轮之后才发完，相处偏好仍按本轮开始的时间处理。
     preference_observed_at = datetime.now() if turn_id else None
@@ -344,7 +362,10 @@ async def _flush(win: _UserWindow) -> None:
                 win.target_id, turn_id, user_transcript, incoming=incoming,
             )
 
-    # 读图：本批所有消息里的**所有**图片统一在回复前解析（不是收到就秒解析，避免节奏割裂）
+    # 读图：PREUNDERSTANDING 开启时不再单独调用视觉模型；图片交给理解前置和文字一起读。
+    u_image_mode = preunderstanding.enabled()
+    image_inputs: list[str] = []
+
     async def _parse(src: tuple[str, str]) -> str:
         u, f = src
         if not u and not f:
@@ -353,16 +374,73 @@ async def _flush(win: _UserWindow) -> None:
         return desc or "灰泽满收到一张图片，但暂时没看清里面的内容"  # 兜底保证可回
 
     jobs = [(i, src) for i, (_, _, srcs) in enumerate(msgs) for src in srcs]
-    results = await asyncio.gather(*[_parse(src) for _, src in jobs])
-    descs = [[] for _ in msgs]
-    for (i, _), d in zip(jobs, results):
-        if d:
-            descs[i].append(d)
-    all_descs = [d for ds in descs for d in ds]
-    # 给模型看的呈现（可能被压成情绪短标签）vs 给归纳/日志用的完整描述：
-    parsed = [(s, t, [_image_note(t, d) for d in ds])
-              for (s, t, _), ds in zip(msgs, descs)]     # (sender, text, [图片呈现...])
-    full = [(s, t, ds) for (s, t, _), ds in zip(msgs, descs)]  # 完整描述（归纳/日志用）
+
+    async def load_names():
+        # 群成员信息与识图无依赖。按发言人去重，不并发轰炸 QQ 适配器。
+        senders = dict.fromkeys(s for s, text, images in msgs if text.strip() or images)
+        return {s: await _get_sender_name(win.bot, win.target_id, s) for s in senders}
+
+    async def read_images():
+        # 同批相同的 (url, file) 只识别一次。按原位置展开，保留复读和各自的配文。
+        sources = dict.fromkeys(src for _, src in jobs)
+        descriptions = await asyncio.gather(*(_parse(src) for src in sources))
+        by_source = dict(zip(sources, descriptions))
+        return [by_source[src] for _, src in jobs]
+
+    async def read_image_uris():
+        sources = dict.fromkeys(src for _, src in jobs)
+
+        async def one(src):
+            data = await _load_image_bytes_src(win.bot, *src)
+            if not data:
+                return ""
+            try:
+                normalized = await asyncio.to_thread(_normalize_image, data)
+            except Exception as e:
+                print(f"⚠️ 图片解码/转码失败（忽略）: {e}")
+                return ""
+            return _to_data_uri(normalized, "image/jpeg")
+
+        values = await asyncio.gather(*(one(src) for src in sources))
+        return dict(zip(sources, values))
+
+    sender_names = {}
+    if u_image_mode:
+        if not win.is_private:
+            uri_by_src, sender_names = await aux_runtime.parallel(
+                ("加载图片", read_image_uris()), ("群成员信息", load_names()))
+        else:
+            uri_by_src = await read_image_uris()
+        descs = [[] for _ in msgs]
+        index_by_src: dict[tuple[str, str], int] = {}
+        for i, (_, _text, srcs) in enumerate(msgs):
+            for src in srcs:
+                uri = uri_by_src.get(src) or ""
+                if not uri:
+                    descs[i].append("[图片加载失败]")
+                    continue
+                if src not in index_by_src:
+                    index_by_src[src] = len(image_inputs) + 1
+                    image_inputs.append(uri)
+                descs[i].append(f"[图{index_by_src[src]}]")
+        all_descs = [d for ds in descs for d in ds]
+        parsed = [(s, t, list(ds)) for (s, t, _), ds in zip(msgs, descs)]
+        full = [(s, t, list(ds)) for (s, t, _), ds in zip(msgs, descs)]
+    else:
+        if not win.is_private:
+            results, sender_names = await aux_runtime.parallel(
+                ("批量识图", read_images()), ("群成员信息", load_names()))
+        else:
+            results = await read_images()
+        descs = [[] for _ in msgs]
+        for (i, _), d in zip(jobs, results):
+            if d:
+                descs[i].append(d)
+        all_descs = [d for ds in descs for d in ds]
+        # 给模型看的呈现（可能被压成情绪短标签）vs 给归纳/日志用的完整描述：
+        parsed = [(s, t, [_image_note(t, d) for d in ds])
+                  for (s, t, _), ds in zip(msgs, descs)]     # (sender, text, [图片呈现...])
+        full = [(s, t, ds) for (s, t, _), ds in zip(msgs, descs)]  # 完整描述（归纳/日志用）
 
     # 组装：
     # · 私聊 = 原始 transcript + 给本轮模型看的带时间版本（图片按顺序内联）
@@ -401,7 +479,7 @@ async def _flush(win: _UserWindow) -> None:
             text = t.strip()
             if not text and not ds:
                 continue
-            name = await _get_sender_name(win.bot, win.target_id, s)
+            name = sender_names[s]
             last_speaker = name
             if text:
                 id_to_name[s] = name
@@ -439,8 +517,9 @@ async def _flush(win: _UserWindow) -> None:
             group_address_note = "；".join(addressed_lines[:3])
         reply_to = addressed_speakers[-1] if addressed_speakers else last_speaker
 
-    vision_desc = "；".join(_plain_note(n) for _, _, ds in parsed for n in ds)
-    img_count = sum(len(ds) for _, _, ds in parsed)
+    vision_desc = ("；".join(n for _, _, ds in parsed for n in ds) if u_image_mode else
+                   "；".join(_plain_note(n) for _, _, ds in parsed for n in ds))
+    img_count = len(image_inputs) if u_image_mode else sum(len(ds) for _, _, ds in parsed)
     print(f"[读秒] {'群' if not win.is_private else '私聊'}={win.target_id} "
           f"攒批 {len(msgs)} 条 → 回复" + (f"（含 {img_count} 张图）" if img_count else ""))
 
@@ -450,7 +529,8 @@ async def _flush(win: _UserWindow) -> None:
     batch_summary = ""
     group_thread_note = ""
     if win.is_private:
-        batch_summary = await summarize_batch([(t, "；".join(ds)) for _, t, ds in full])
+        if not preunderstanding.enabled():
+            batch_summary = await summarize_batch([(t, "；".join(ds)) for _, t, ds in full])
     else:
         group_thread_note = await summarize_group_batch(group_items)
     # 群近况写入群记忆（有冷却，防碎碎念刷爆；只记有信息量的归纳）
@@ -479,9 +559,6 @@ async def _flush(win: _UserWindow) -> None:
     # 批次级标记不该被当成"对话历史"喂回去（record_text，见 core.handle_chat）。
     record_kwargs = {}
     if win.is_private:
-        # 引用或转发的补全可能让较早的点歌晚于取消入队；QQ 同秒消息按入口次序判。
-        ordered = sorted(zip(msgs, metas),
-                         key=lambda pair: (pair[1].get("ts") or 0, pair[1].get("authored_order") or 0))
         record_kwargs["authored_text"] = _combine_text(
             (meta.get("authored_text", text),) for (_, text, _), meta in ordered
         )
@@ -497,6 +574,7 @@ async def _flush(win: _UserWindow) -> None:
     except Exception as e:
         print(f"⚠️ 动作偏好记录失败（忽略）: {e}")
     reply = await handle_chat(win.target_id, combined, vision_desc=vision_desc,
+                              image_inputs=image_inputs if u_image_mode else None,
                               batch_summary=batch_summary, is_group=not win.is_private,
                               user_transcript=user_transcript,
                               timed_user_transcript=timed_user_transcript,
@@ -510,21 +588,13 @@ async def _flush(win: _UserWindow) -> None:
                               can_suggest_sticker=lambda topic: not _sticker_block_reason(
                                   _sticker_state.get(win.target_id), topic),
                               **record_kwargs)
-    # <reply:编号>：桥接式群聊的“接某一条”协议。只在群聊生效；
-    # 编号映射到本批消息的 QQ message_id，发送时变成引用回复。
-    # 标签必须在 clean_reply / 落盘之前剥掉，绝不能发到 QQ 上。
+    # 先读动作元数据，之后的正文清洗会把 Reply 变成普通字符串。
+    actions = getattr(reply, "actions", {}) or {}
     reply_mid = ""
     if not win.is_private and reply:
-        m = re.search(r"<reply:(\d+)>", reply)
-        if m:
-            n = int(m.group(1))
-            reply_mid = str(group_refs.get(n, {}).get("message_id") or "")
-            reply = (reply[:m.start()] + reply[m.end():]).strip()
-        # 模型偶尔会把用户消息里的 [1] 当成自己的编号照抄；群聊开头剥掉。
-        reply = re.sub(r"^\s*\[\d+\]\s*", "", reply).strip()
-    # 动作意图挂在她这句的 Reply 上（handle_chat 已剥掉 [[语音]]/[[表情:类别]] 标记）；
-    # clean_reply 返回普通 str，会把这个属性丢掉，所以先取出来。
-    actions = getattr(reply, "actions", {}) or {}
+        reply, raw_index = extract_group_reply_tag(reply)
+        index = actions.get("group_reply_index", raw_index)
+        reply_mid = str(group_refs.get(index, {}).get("message_id") or "")
     song = actions.get("song") if is_private else None
     song_offer = is_private and actions.get("song_offer")
     memory_context = getattr(reply, "memory_context", None) if turn_id else None
@@ -630,9 +700,9 @@ async def _flush(win: _UserWindow) -> None:
                 _finish_memory()
 
     try:
-        # 用户要语音时短句也尝试；合成或发送失败后再发文字。
+        # 群里的原生引用由文字发送完成。其余回复按会话偏好选语音。
         voice_ok = False
-        if song is None and not song_offer and should_voice(reply, force=(
+        if not reply_mid and song is None and not song_offer and should_voice(reply, force=(
             voice_requested(combined) or bool(actions.get("voice"))
             or session_memory.voice_preference_active(win.target_id)
         )):
@@ -737,7 +807,7 @@ async def _maybe_send_sticker(win: _UserWindow, reply: str,
             st["turns"] += 1
         log_event(blocked, session=win.target_id, kind=kind)
         return
-    deepseek_client, zhipu_client = _get_clients()
+    deepseek_client, zhipu_client = aux_clients_or(_get_clients)
     # 语境给表情包模型：只看 reply 时它不知道对面刚说了什么/什么情绪，
     # 只能判断“这句话像不像委屈”，判断不了“该不该安慰”。（2026-11-11 试点）
     ctx_parts = []

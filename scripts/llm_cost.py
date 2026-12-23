@@ -103,6 +103,8 @@ NO_ROUTE = "（未标）"
 # ⚠️ 加了新的 `log_cache_usage(resp, "新名字")` 就把这里补一行，否则报告里会只剩一个数字。
 TAG_DOCS = {
     "主回复": ("生成她真正发给用户的那句话", "core.generate_reply —— **唯一用户看得见的调用**", "每轮 1 次"),
+    "理解前置": ("读懂这一轮 + 更新会话状态（需要时先查萌娘百科/联网再整合）",
+                 "preunderstanding.understand_turn（PREUNDERSTANDING=1 时替代话题探测）", "每轮 1~2 次"),
     "话题探测": ("判话题延续/切换 + 短消息补全语义", "session_memory.probe_session（判完同步注入）", "每轮 1 次"),
     "行为分类": ("拿用户这句去 17 条 behaviors 里判「这是哪种情景」+ 数连续索要第几轮",
                  "routing.classify_l3", "每轮 1 次"),

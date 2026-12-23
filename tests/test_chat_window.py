@@ -8,6 +8,65 @@ import pytest
 
 from src.plugins.chatbot import chat_window as cw
 from src.plugins.chatbot import core
+from src.plugins.chatbot import repeat_guard as guard
+
+
+class TestRepeatGuard:
+    async def test_fifth_cancels_pending_and_only_pauses_one_private_chat(self, monkeypatch):
+        monkeypatch.setattr(cw, "_windows", {})
+        for i in range(4):
+            cw.enqueue("1", "1", f"引用{i} 自动回复", [], None, True,
+                       authored_text="自动回复", message_id=str(i))
+        win = cw._windows["1"]
+        pending = win.task
+        assert len(win.pending) == 4
+        cw.enqueue("1", "1", "自动回复", [], None, True, message_id="4")
+        await asyncio.sleep(0)
+        assert pending.done() and not win.pending and not win.pending_meta
+        cw.enqueue("1", "1", "还有人吗", [], None, True)
+        assert "1" not in cw._windows
+        cw.enqueue("2", "2", "自动回复", [], None, True)
+        cw.enqueue("group", "1", "自动回复", [], None, False)
+        assert set(cw._windows) == {"2", "group"}
+        for w in cw._windows.values():
+            w.task.cancel()
+
+    def test_cooldown_is_fixed_and_does_not_replay(self, monkeypatch):
+        now = 0
+        monkeypatch.setattr(guard, "monotonic", lambda: now)
+        for i in range(5):
+            now += 60
+            assert guard.block_incoming("1", "同一句 ", str(i)) == (i == 4)
+        now += guard.PAUSE - 1
+        assert guard.block_incoming("1", "同一句", "5")
+        now += 1
+        assert not guard.paused("1")
+        assert not guard.block_incoming("1", "同一句", "6")
+
+    def test_window_breaks_and_duplicate_events(self, monkeypatch):
+        now = 0
+        monkeypatch.setattr(guard, "monotonic", lambda: now)
+        for text in ("其他内容", "", "其他内容"):
+            for i in range(4):
+                assert not guard.block_incoming("1", "你好", str(i))
+            assert guard.block_incoming("1", "你好", "3")
+            assert not guard.paused("1")
+            assert not guard.block_incoming("1", text, "break")
+        for i in range(8):
+            now += guard.WINDOW
+            assert not guard.block_incoming("1", "你好", str(i))
+
+    async def test_broadcast_skips_paused_user(self):
+        from unittest.mock import AsyncMock
+        from src.plugins.chatbot import proactive
+        for i in range(5):
+            guard.block_incoming("1", "自动回复", str(i))
+        bot = AsyncMock()
+        assert await proactive.deliver_proactive(bot, 1, "你好") == "paused"
+        stats = await proactive.broadcast_proactive(bot, [1, 2], "你好", record=False)
+        assert stats == {"total": 1, "text": 1, "voice": 0, "failed": 0}
+        bot.send_private_msg.assert_awaited_once()
+        assert bot.send_private_msg.await_args.kwargs["user_id"] == "2"
 
 
 class TestCombineText:
@@ -213,8 +272,8 @@ class TestFlush:
         assert captured["raw"] == "我刚下班\n给你看\n[图片：一张猫]\n[图片：一张狗]"
         assert captured["summary_input"] == [("我刚下班\n给你看", ""), ("", "一张猫；一张狗")]
         assert captured["timed"] == (
-            "[北京时间 11月25日 23:59] 我刚下班\n给你看\n"
-            "[北京时间 11月26日 00:00] [图片：一张猫]\n[图片：一张狗]"
+            "[北京时间 2026年11月25日 23:59] 我刚下班\n给你看\n"
+            "[北京时间 2026年11月26日 00:00] [图片：一张猫]\n[图片：一张狗]"
         )
 
     async def test_flush_reads_image_at_reply_time(self, monkeypatch):
@@ -250,9 +309,13 @@ class TestFlush:
         assert sent == ["这碗面好香"]
 
     async def test_flush_reads_all_images_of_one_message(self, monkeypatch):
-        """一条消息带多张图：每张都要解析，且归纳层也拿到完整描述。"""
+        """同批复读图片只识别一次，原消息顺序和配文都保留。"""
         win = cw._UserWindow("u10")
-        win.pending = [("u10", "你看", [("http://a", "fa"), ("http://b", "fb")])]
+        win.pending = [
+            ("u10", "你看", [("http://a", "fa"), ("http://b", "fb")]),
+            ("u10", "还是第一张", [("http://a", "fa")]),
+        ]
+        calls = []
         captured = {}
 
         async def fake_handle(uid, text, vision_desc="", batch_summary="", is_group=False, user_transcript="", **kwargs):
@@ -264,6 +327,7 @@ class TestFlush:
             return ""
 
         async def fake_describe(bot, url, file):
+            calls.append((url, file))
             return {"http://a": "一张猫", "http://b": "一张狗"}[url]
 
         async def fake_send(win_, content):
@@ -284,8 +348,9 @@ class TestFlush:
         monkeypatch.setattr(cw, "_sticker_state", {})
 
         await cw._flush(win)
-        assert captured["vision"] == "一张猫；一张狗"
-        assert captured["summary_msgs"] == [("你看", "一张猫；一张狗")]
+        assert sorted(calls) == [("http://a", "fa"), ("http://b", "fb")]
+        assert captured["vision"] == "一张猫；一张狗；一张猫"
+        assert captured["summary_msgs"] == [("你看", "一张猫；一张狗"), ("还是第一张", "一张猫")]
 
     async def test_sticker_description_compacted_when_text_has_topic(self, monkeypatch):
         """文字+表情包：描述压成情绪短标签，**名词不进当前批次**（2807992783 的翻车点）。
@@ -726,7 +791,18 @@ class TestGroupTranscript:
 class TestGroupReplyTag:
     """群聊 <reply:编号>：映射到本批消息的 QQ message_id，标签必须从正文剥掉。"""
 
-    async def test_reply_tag_maps_and_strips(self, monkeypatch):
+    @pytest.mark.parametrize("generated,expected_text,expected_mid", [
+        ("<reply:1>[1]在呢", "在呢", "12345"),
+        ("<reply:1>先说这句。<reply:6>十点半没回消息就训。", "先说这句。十点半没回消息就训。", "12345"),
+        (r"\<reply ： １>在呢＜reply:6＞", "在呢", "12345"),
+        ("[1] 灰泽满：先说这句。[2] 灰泽满：还有一句。［３］ 灰泽满Hazel: 最后一句。",
+         "先说这句。还有一句。最后一句。", ""),
+        ("原话是「[2] 灰泽满：晚安」。那我选[3]。", "原话是「[2] 灰泽满：晚安」。那我选[3]。", ""),
+        ("<reply:6>在呢<reply:1>", "在呢", ""),
+        ("<reply:1><reply:6>", "", ""),
+        (core.Reply("在呢", {"group_reply_index": 1, "voice": True, "sticker": "开心"}), "在呢", "12345"),
+    ])
+    async def test_reply_tag_maps_and_strips(self, monkeypatch, generated, expected_text, expected_mid):
         win = cw._UserWindow("g3")
         win.is_private = False
         win.pending = [("u1", "在吗", [])]
@@ -742,25 +818,34 @@ class TestGroupReplyTag:
         async def fake_handle(uid, text, vision_desc="", batch_summary="", is_group=False,
                               user_transcript="", **kwargs):
             captured["transcript"] = user_transcript
-            return "<reply:1>[1]在呢"
+            return generated
 
         async def fake_summarize(msgs):
             return ""
 
-        async def fake_pick(client, reply, avoid_groups=None, **kwargs):
-            return None
+        async def fake_sticker(win_, reply, *, context, preferred_group):
+            captured["preferred_group"] = preferred_group
 
         async def fake_send(win_, content, reply_mid=""):
             captured.update(content=content, mid=reply_mid)
+
+        async def unexpected_voice(*_args):
+            pytest.fail("带有效引用的群聊回复应走引用文本发送")
+
+        def fake_log_turn(_target, _group, _user, reply, **_kwargs):
+            captured["logged"] = reply
 
         monkeypatch.setattr(cw, "_get_sender_name", fake_name)
         monkeypatch.setattr(cw, "should_reply_in_group", fake_gate)
         monkeypatch.setattr(cw, "handle_chat", fake_handle)
         monkeypatch.setattr(cw, "summarize_batch", fake_summarize)
         monkeypatch.setattr(cw, "_get_clients", lambda: (object(), None))
-        monkeypatch.setattr(cw, "pick_sticker", fake_pick)
-        monkeypatch.setattr(cw, "_sticker_state", {})
+        monkeypatch.setattr(cw, "_maybe_send_sticker", fake_sticker)
+        monkeypatch.setattr(cw, "SPLIT_REPLY_ENABLED", False)
+        monkeypatch.setattr(cw, "should_voice", lambda *_args, **_kwargs: isinstance(generated, core.Reply))
+        monkeypatch.setattr(cw, "send_voice", unexpected_voice)
         monkeypatch.setattr(cw, "_send", fake_send)
+        monkeypatch.setattr(cw, "log_turn", fake_log_turn)
         monkeypatch.setattr(cw.group_memory, "upsert_members", lambda *a, **k: None)
         monkeypatch.setattr(cw.group_memory, "add_event", lambda *a, **k: None)
 
@@ -768,8 +853,12 @@ class TestGroupReplyTag:
 
         # 相对时间：180 秒 → 3分钟前
         assert captured["transcript"] == "[1] 甲（3分钟前）：在吗"
-        assert captured["content"] == "在呢"
-        assert captured["mid"] == "12345"
+        assert captured.get("content", "") == expected_text
+        assert captured.get("logged", "") == expected_text
+        assert captured.get("mid", "") == expected_mid
+        if isinstance(generated, core.Reply):
+            assert captured["preferred_group"] == "开心"
+
     """被打断的批次不能丢（2026-10-20「跑步呀」事故）。
 
     旧实现一进 `_flush` 就把 pending 清空；新消息取消回复任务时，那批已经被取走 →
@@ -945,3 +1034,15 @@ class _StickerBot:
 
     async def send_group_msg(self, **kwargs):
         pass
+
+
+async def test_no_second_vision_budget_after_successful_download(monkeypatch):
+    from unittest.mock import AsyncMock
+    from src.plugins.chatbot import chat_window as cw
+
+    bot = AsyncMock()
+    monkeypatch.setattr(cw, "get_vision_client", lambda: object())
+    monkeypatch.setattr(cw, "_read_image_bytes", AsyncMock(return_value=b"image"))
+    monkeypatch.setattr(cw, "describe_image_bytes", AsyncMock(return_value=""))
+    assert await cw._describe_image_src(bot, "https://example.invalid/a", "file") == ""
+    bot.get_image.assert_not_awaited()

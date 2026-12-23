@@ -23,7 +23,6 @@
 """
 import argparse
 import asyncio
-import json
 import os
 import sys
 import tempfile
@@ -41,6 +40,7 @@ nonebot.get_driver().register_adapter(ONEBOT_V11Adapter)
 nonebot.load_plugins("src/plugins")
 
 from src.plugins.chatbot import memory_v2  # noqa: E402
+from scripts.memory_v2_tool import isolated_memory_dirs  # noqa: E402
 from src.plugins.chatbot.config import _get_clients, _get_model_name  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 20, 0, 0)
@@ -157,7 +157,11 @@ SCENARIOS = [
 
 
 async def run_one(client, model, sc) -> bool:
-    tmp = tempfile.mkdtemp()
+    with tempfile.TemporaryDirectory() as tmp, isolated_memory_dirs():
+        return await _run_in_dir(client, model, sc, tmp)
+
+
+async def _run_in_dir(client, model, sc, tmp) -> bool:
     store = memory_v2.ShadowMemoryStore(
         state_file=os.path.join(tmp, "s.json"),
         audit_file=os.path.join(tmp, "a.jsonl"),
@@ -181,15 +185,15 @@ async def run_one(client, model, sc) -> bool:
 
     print(f"\n{'=' * 72}\n【{sc['name']}】{sc['expect']}")
     print(f"  他说：{sc['user']}")
-    print(f"  预置：")
+    print("  预置：")
     for m in before:
         print(f"      {m['kind']:<22}{m['key']:<28}{m['value'][:30]}  ({m.get('status')})")
-    print(f"  模型这轮新写的：")
+    print("  模型这轮新写的：")
     if not new:
         print("      （没有）")
     for m in new:
         print(f"      {m['kind']:<22}{m['key']:<28}{m['value'][:30]}  ({m.get('status')})")
-    print(f"  入库后活着的：")
+    print("  入库后活着的：")
     for m in alive:
         print(f"      {m['kind']:<22}{m['key']:<28}{m['value'][:30]}  ({m.get('status')})")
 

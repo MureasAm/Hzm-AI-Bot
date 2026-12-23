@@ -303,11 +303,14 @@ _PLANNING_REPLY_STEPS_RE = re.compile(
 )
 
 
-# 草稿通常组合了上下文、规则权衡和候选台词，单独一个信号不够。
+# 2026-12-15 群聊事故：连续正文中先概括发言，再权衡人设、起草台词。
+# “回复：”也常出现在正常转述中，必须和独立的分析、起草信号组合判断。
 _DRAFT_CONTEXT_RE = re.compile(
     r"(?:^|[。！？；\n])\s*(?:用户[^，。！？；：:\n]{1,32}?(?:提到|发来|发了|问了|说了|在说|表示)"
+    r"|用户(?:连续|又|刚才|现在|这轮|本轮|一直|突然|坚持|似乎|好像|在|需要)?(?:丢来|发来|发了|问了|说了|提到|表示|要求|问|想|要|希望|担心)"
     r"|(?:这是|现在是|当前是|这里是)群聊|(?:本轮|当前)用户)"
 )
+_DRAFT_PAST_RE = re.compile(r"前面(?:她|他|用户)(?:说了|说|提到|发了)")
 _DRAFT_RULE_RE = re.compile(
     r"(?:按(?:照)?|遵守|根据|遵循|符合)(?:我的|她的|这个)?(?:事实纪律|角色设定|人设要求|回复规则)"
     r"|(?:角色设定|人设|本轮回复)(?:要求|要保持|需要|不能|应该)"
@@ -315,10 +318,23 @@ _DRAFT_RULE_RE = re.compile(
 _DRAFT_INTENT_RE = re.compile(
     r"(?:我来|我可以|可以|应该|考虑|适合|决定)(?:简短地?|谨慎地?|直接|简单地?|这样)?"
     r"(?:接一句|回一句|回复一句|这样回|这样回复)"
+    r"|(?:可以|应该|需要)(?:简短|认真|更自然|自然|直接|温柔|轻一点?){1,2}(?:地)?(?:说|回|答|收尾)"
 )
 _DRAFT_OUTPUT_RE = re.compile(
     r"(?:^|[。！？；\n])\s*(?:最终|正式|实际|备选|候选)?(?:回复|回应|回|回答|输出|台词)"
     r"\s*[：:]\s*[“「『\"]"
+)
+# 识别裸的“回复：”草稿输出，没有引号。
+# 必须和上下文/意图信号组合，避免误伤正常转述“可以简短回一句。回复：收到。”
+_DRAFT_OUTPUT_BARE_RE = re.compile(
+    r"(?:^|[。！？；\n])\s*(?:最终|正式|实际|备选|候选)?(?:回复|回应|回答|输出|台词)\s*[：:](?!\s*[“「『\"])"
+)
+# 识别把起草后的自我批改也写进正文的情况。
+# （“回复要短”“—— 有点太软？可以更自然：……”“我觉得：……”“我选：……”）。
+# 单独出现不算，必须伴随“回复：”输出且至少两个批改信号。
+_DRAFT_META_RE = re.compile(
+    r"(?:回复要短|字数合适|不要长篇|有点太(?:软|硬)|可以更自然|语气词适量|不要每句都"
+    r"|我觉得[：:]\s*[“\"]|我选[：:]|不确定，?可能不需要|可以带一点点)"
 )
 
 
@@ -338,6 +354,12 @@ def planning_leak_reason(reply: str) -> str:
         if _DRAFT_CONTEXT_RE.search(t) or _DRAFT_INTENT_RE.search(t) or _DRAFT_OUTPUT_RE.search(t):
             return "正文式草稿"
     elif _DRAFT_CONTEXT_RE.search(t) and _DRAFT_INTENT_RE.search(t) and _DRAFT_OUTPUT_RE.search(t):
+        return "正文式草稿"
+    if ((_DRAFT_CONTEXT_RE.search(t) or _DRAFT_PAST_RE.search(t))
+            and _DRAFT_INTENT_RE.search(t) and _DRAFT_OUTPUT_BARE_RE.search(t)):
+        return "正文式草稿"
+    if ((_DRAFT_OUTPUT_RE.search(t) or _DRAFT_OUTPUT_BARE_RE.search(t))
+            and len(_DRAFT_META_RE.findall(t)) >= 2):
         return "正文式草稿"
     # 只有分点不够。真实事故还带着本轮用户分析和一组给模型自己的起草备注。
     if _PLANNING_REPLY_STEPS_RE.search(t) or (
@@ -627,8 +649,10 @@ def is_emotion_only_query(query: str) -> bool:
     它没有话题词，做语义检索会误命中无关样本。对齐纯表情消息的既有设计：
     跳过语义检索，补全句只作语气提示（query_hint）注入。
     """
-    q = (query or "").strip()
-    return q.startswith("用户发") and "表情" in q
+    return bool(re.fullmatch(
+        r"用户发(?:了|来)(?:一?[个枚张])?[「“\"]?[\w·]{1,12}[」”\"]?(?:的)?(?:QQ)?表情[。！!]?",
+        (query or "").strip(),
+    ))
 
 
 # 引用和代码在判断时跳过，改写后还要核对它们是否原样保留。
@@ -863,16 +887,81 @@ def template_rewrite_preserves(original: str, revised: str) -> bool:
 _ACTION_TAG_RE = re.compile(
     r"\[\[\s*(语音|表情\s*[:：]\s*([^\[\]]{1,12})|唱歌(?:\s*[:：]\s*([^\[\]\r\n]*))?)\s*\]\]"
 )
+# 历史行用单括号 `[语音]` 记消息形态，模型会照抄；单括号不是正式动作标记，
+# 以前会原样发给用户（2026-12-05「[语音条] 唱《小幸运》片段」就是这么漏的）。
+# 把语音/唱歌的单括号（含全角）归一成 `[[...]]`，交给同一套执行器；引文与代码原样保留。
+# 表情不在此列：句尾单括号按 `_TRAILING_STICKER_SHORTHAND_RE` “去掉但不发”的既有约定处理。
+_SINGLE_ACTION_TAG_RE = re.compile(
+    r"(?<!\[)(?<!［)(?:\[{1,2}|［{1,2})\s*"
+    r"(?P<inner>语音|唱歌(?:\s*[:：]\s*[^\[\]［］\r\n]*)?)\s*"
+    r"(?:\]{1,2}|］{1,2})(?!\])"
+)
+# 全角双括号的表情标记（［［表情:类别］］）是正式标记的宽度写错版，
+# 类别真实时归一成 ASCII 双括号交给执行器。
+_FULLWIDTH_STICKER_TAG_RE = re.compile(
+    r"(?<!［)［［\s*表情\s*[:：]\s*(?P<group>[^［］\r\n]{1,12})\s*］］"
+)
+# 单括号表情是模型的简写/历史残留：已知类别时只删除，不升级成发图动作
+# （句尾的既有权衡见 `_TRAILING_STICKER_SHORTHAND_RE`）。引文与代码里的不动。
+_SINGLE_STICKER_TAG_RE = re.compile(
+    r"(?<!\[)\[\s*表情\s*[:：]\s*(?P<ascii>[^\[\]\r\n]{1,12})\s*\](?!\])|"
+    r"(?<!［)［\s*表情\s*[:：]\s*(?P<wide>[^［］\r\n]{1,12})\s*］(?!］)"
+)
+
+
+def normalize_action_tags(text: str, *, sticker_groups: Collection[str] = ()) -> str:
+    """把单括号/全角的语音、唱歌标记归一成正式的 `[[...]]`，引文与代码原样保留。"""
+    if not text or ("[" not in text and "［" not in text):
+        return text
+
+    def _to_tag(match: re.Match) -> str:
+        return f"[[{match.group('inner').strip()}]]"
+
+    def _to_sticker_tag(match: re.Match) -> str:
+        group = match.group("group").strip()
+        return f"[[表情:{group}]]" if group in sticker_groups else match.group(0)
+
+    def _normalize(segment: str) -> str:
+        return _FULLWIDTH_STICKER_TAG_RE.sub(
+            _to_sticker_tag, _SINGLE_ACTION_TAG_RE.sub(_to_tag, segment))
+
+    parts = []
+    last = 0
+    for literal in _STYLE_LITERAL_RE.finditer(text):
+        parts.append(_normalize(text[last:literal.start()]))
+        parts.append(literal.group())
+        last = literal.end()
+    parts.append(_normalize(text[last:]))
+    return "".join(parts)
+
+
+def _strip_single_sticker_tags(text: str, sticker_groups: Collection[str]) -> str:
+    """删掉已知类别的单括号表情标记；未知类别/引文/代码保持原样。"""
+    if not text or not sticker_groups or ("[" not in text and "［" not in text):
+        return text
+
+    def _sub(match: re.Match) -> str:
+        group = (match.group("ascii") or match.group("wide") or "").strip()
+        return "" if group in sticker_groups else match.group(0)
+
+    parts = []
+    last = 0
+    for literal in _STYLE_LITERAL_RE.finditer(text):
+        parts.append(_SINGLE_STICKER_TAG_RE.sub(_sub, text[last:literal.start()]))
+        parts.append(literal.group())
+        last = literal.end()
+    parts.append(_SINGLE_STICKER_TAG_RE.sub(_sub, text[last:]))
+    return "".join(parts)
 _TRAILING_STICKER_SHORTHAND_RE = re.compile(
     r"(?<!\[)(?:\[\[\s*(?P<bare>[^\[\]\r\n]{1,12})\s*\]\]|"
     r"\[表情(?:包)?\s*[:：]\s*(?P<single>[^\[\]\r\n]{1,12})\s*\])"
     r"\s*(?P<punct>[。！？!?…～~]*)\s*\Z"
 )
-_SONG_RECEIPT_LABEL = r"[ \t]*(?:唱歌片段|唱歌完整版|歌曲文件|唱歌文件)[ \t]*"
+_SONG_RECEIPT_LABEL = r"[ \t]*(?:唱歌片段|唱歌完整版|歌曲文件|唱歌文件|语音条|语音消息)[ \t]*"
 _SONG_RECEIPT_OR_LITERAL_RE = re.compile(
     rf"{_STYLE_LITERAL_RE.pattern}|(?P<receipt>"
-    rf"\[{{1,2}}{_SONG_RECEIPT_LABEL}\]{{1,2}}|"
-    rf"［{{1,2}}{_SONG_RECEIPT_LABEL}］{{1,2}}|【{_SONG_RECEIPT_LABEL}】)"
+    rf"\[{{1,2}}{_SONG_RECEIPT_LABEL}\]{{1,2}}[ \t]*|"
+    rf"［{{1,2}}{_SONG_RECEIPT_LABEL}］{{1,2}}[ \t]*|【{_SONG_RECEIPT_LABEL}】[ \t]*)"
 )
 
 
@@ -891,6 +980,32 @@ def strip_song_receipts(text: str) -> tuple[str, bool]:
     return (cleaned.strip(), True) if found else (text, False)
 
 
+_GROUP_REPLY_TAG_RE = re.compile(r"\\?[<＜][ \t]*reply[ \t]*[:：][ \t]*(\d+)[ \t]*[>＞]", re.IGNORECASE)
+_GROUP_BATCH_PREFIX_RE = re.compile(r"^\s*\[\d+\]\s*")
+_GROUP_TRANSCRIPT_OR_LITERAL_RE = re.compile(
+    rf"{_STYLE_LITERAL_RE.pattern}|(?P<speaker_prefix>"
+    r"[\[［][ \t]*\d+[ \t]*[\]］][ \t\u3000]*"
+    r"(?:灰泽满(?:Hazel)?|hzm|小满)[ \t]*[:：][ \t\u3000]*)",
+    re.IGNORECASE,
+)
+
+
+def extract_group_reply_tag(text: str) -> tuple[str, int | None]:
+    """取第一枚引用编号，清除群聊的引用标记和仿写的发言人前缀。"""
+    first = _GROUP_REPLY_TAG_RE.search(text)
+    clean = _GROUP_REPLY_TAG_RE.sub("", text)
+    clean = _GROUP_TRANSCRIPT_OR_LITERAL_RE.sub(
+        lambda match: "" if match.lastgroup == "speaker_prefix" else match[0], clean,
+    )
+    clean = _GROUP_BATCH_PREFIX_RE.sub("", clean).strip()
+    if first is None:
+        return clean, None
+    try:
+        return clean, int(first[1])
+    except ValueError:
+        return clean, None
+
+
 class Reply(str):
     """回复字符串 + 本轮动作意图；继承 str，老的 `== "..."` 用法全部不变。"""
 
@@ -906,6 +1021,7 @@ def extract_action_tags(text: str, *, sticker_groups: Collection[str] = ()) -> t
     标记是**模型对下游动作的意图**，不是给人看的话；任何链路（发送/记忆/转述）
     都必须用剥掉后的文本。重复标记以最后一个为准，不报错。
     """
+    text = normalize_action_tags(text or "", sticker_groups=sticker_groups)
     actions = {"voice": False, "sticker": ""}
 
     def _sub(m):
@@ -925,6 +1041,7 @@ def extract_action_tags(text: str, *, sticker_groups: Collection[str] = ()) -> t
             break
         prefix = clean[:tail.start()].rstrip("，,、 \t\r\n")
         clean = prefix + tail.group("punct") if prefix else ""
+    clean = _strip_single_sticker_tags(clean, sticker_groups)
     # 标记常跟在句末，剥掉后别留双空格/悬空逗号
     clean = re.sub(r"[ 	]{2,}", " ", clean).strip()
     clean = re.sub(r"[，,、]\s*$", "", clean).strip()

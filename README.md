@@ -2,6 +2,8 @@
 
 一个你可以在 QQ 里聊天的虚拟主播，和让她「活」下来的那套工程。
 
+当前版本：**V14.0（2026-12-24）**。
+
 
 
 ---
@@ -12,23 +14,23 @@
 
 ## 一些功能与特点
 
-当前项目版本：**V13.6（2026-12-24）**。
-
 自 2026 年 9 月起，她一直在真实的 QQ 环境里运行：日志覆盖 47 天、约 4.4 万轮对话。
 
 - **记得住答应过的事** 隔了一周再提起，她还知道你们说好过什么。
 - **知道「现在」** 几点、什么天气、她是不是在直播，都会影响她怎么回。
 - **听得懂黑话** Terms库，了解词是什么意思，会做出什么反应。
-- **有声音，也有样子** 会发语音、配表情包。私聊可点歌，支持经典两句、整首语音条，以及明确要求时发送完整音频文件。曲库需自行配置，不随仓库分发。普通语音回复含英文字母时改发原文；录音点唱走独立的发送流程。
+- **有声音，也有样子** 会发语音、配表情包。
 - **结合动态主动发送** B 站开播、下播通知、配合动态抓取转主动发出更贴近生活的消息。
 - **提醒需求** 对于提醒类的信息记录并且主动发送
 
 ## 核心搭建方式
 
+- **两段式对话。** 理解前置先结合上下文和图片判断指代、任务、语境与缺失事实；必要时查询已配置的公开资料来源，再把理解摘要和证据交给灰泽满的人格回复模型。它不代写最终回复；`PREUNDERSTANDING=0` 可退回旧路径。
+
 - **骨架 + 注入块。** `persona/core/system_prompt.txt` 是每轮常驻的骨架；`persona/injection/` 是 **24 个注入块**，一块一个文件夹，块里的 `block.json` 写着段头、文案、来源和注入时机。另有 **15 条情景行为**，命中才注入。
-- **注入 v3：稳定卡 + 当前状态（设置 `INJECTION_V3=1` 启用）。** 稳定卡是「关于她」的长期事实（称呼、身份、地点、关系、相处方式）；【当前状态】是动态段（时间、天气、直播、话题、历史、情绪），固定放在最后——稳定段靠前是为了护住前缀缓存。每个块在 `injection_registry.py` 里登记一种 policy：`always` / `context` / `conditional` / `tool` / `guard`。
-- **检索。** RRF、词面与直接匹配负责召回；进入回复前再按本轮的主体、对象、事件和原文证据做筛选，区分直接答案和可选背景。语料 414 条、术语 36 条、偏好 23 条、核心故事 5 条。按任务选判据：归类用 LLM，能说出口的词用子串，说法不可枚举才上向量。
-- **四层记忆 + 事件库。** 短期（每条带「多久前」）/ 会话（话题 + 情绪，按话题老化）/ 群 / 长期。长期记忆是**类型化条目**（事实 / 互动偏好 / 承诺 / 请求），每条带证据、时间域和隐私闸门，支持作废；另有用户事件库与每日记忆。
+- **注入 v3 的稳定卡和当前状态。** 私聊常驻称呼、身份、地点、相处偏好和边界。兴趣、生活与近况按本轮话题补充，过期计划仅供回查。时间、天气、直播、话题、历史和情绪放在最后。每个块在 `injection_registry.py` 中登记为 `always`、`context`、`conditional`、`tool` 或 `guard`。
+- **检索。** 两路 RRF 融合 + 两路直达；语料 414 条、术语 36 条、偏好 23 条、核心故事 5 条。按任务选判据：归类用 LLM，能说出口的词用子串，说法不可枚举才上向量。
+- **四层记忆 + 事件库。** 短期（每条带「多久前」）/ 会话（话题 + 情绪，按话题老化）/ 群 / 长期。长期记忆是**类型化条目**（事实 / 互动偏好 / 承诺），每条带证据、时间域和隐私闸门，支持作废；另有用户事件库与每日记忆。
 - **感知与联动。** 时间天气、直播状态、看图、语音合成、B 站/微博监听 → 主动发言。
 - **评测闭环。** 单元测试、7 条合成生成回归用例和 78 条公开检索评测用例。每轮打印缓存命中，注入轨迹落盘，watchdog 处理假死。
 
@@ -56,7 +58,7 @@ Tips：此处的模型呈现只是暂时参考，为了考虑成本和质量会�
 |:---|:---|
 | 机器人框架 | NoneBot2 + OneBot V11 |
 | QQ 接入 | NapCatQQ |
-| 主回复模型 | `REPLY_*` 可独立配置；支持指定中转的 Gemini 原生接口，保留 HTTP 失败降级 |
+| 主链模型 | apigoto `deepseek-flash` → apigoto `glm-5.3-flash` → DeepSeek 官方 |
 | 辅助链 | apigoto `glm-5.3-flash` → DeepSeek 官方 |
 | 视觉模型 | apigoto `glm-5.3-flash` |
 | Embedding | 智谱 `embedding-3` |
@@ -75,26 +77,29 @@ python -m venv .venv
 pip install -e ".[dev]"
 ```
 
-前置：Python 3.10+、QQ 账号、可用的 NapCatQQ（OneBot v11）环境、主链 API Key 和智谱 API Key（embedding）。辅助链可单独配置；未配置时共用主链。视觉可用独立端点和密钥，不是纯文字启动的前置条件。
-
-> [NapCatQQ 原仓库](https://github.com/NapNeko/NapCatQQ)已宣布告一段落，[原发布页](https://github.com/NapNeko/NapCatQQ/releases)不再提供安装包（2026-11-25 核对）。已有环境可沿用已验证的版本；新装不应依赖该页面，也不要把未验证的第三方包视作官方替代。
+前置：Python 3.10+、QQ 账号 + NapCatQQ、主链 API Key、智谱 API Key（embedding）。辅助链、视觉与公开搜索可按需配置；测试以实际部署解释器和依赖为准。
 
 仓库没有 `.env.example`，需要自己创建 `.env.prod`。至少填 `OPENAI_API_BASE` / `OPENAI_API_KEY` / `OPENAI_MODEL` / `ZHIPU_API_KEY`；视觉、天气、B 站、微博、邮件、语音按需配置，变量名见 `src/plugins/chatbot/config.py`。
 
-启动 NapCat 并登录 → `python bot.py`。改代码或人格数据后要重启 bot（有进程内缓存）。
+先登录 NapCat，再双击 `启动.cmd`（`启动.bat` 兼容同一入口）。按 bot.py → RSSHub → GPT-SoVITS V5 Turbo 的顺序启动，各服务并行加载。语音就绪前，消息可能走文字兜底。修改代码后先关闭旧 bot 窗口，再双击启动器，已运行的服务会跳过。仅启动 bot 可运行 `python bot.py`。
 
-测试：`.venv\Scripts\python.exe -m pytest -q`。当前测试收集数和复核方式见 [地图 §10](docs/地图.md#10-数字来源复核用-全仓数字的权威在这一节)。
+私聊防自动回复循环：同一好友 15 分钟内连续发送 5 条相同纯文本，从第 5 条起暂停回复和主动广播 15 分钟。到期后只处理新消息。计数与暂停状态在重启时清空，不影响群聊或其他好友。
 
-全量离线测试可用 `.venv\Scripts\python.exe -m pytest -q` 运行。本版收集 2379 个用例，2378 通过、1 跳过。
+全量测试（收集 2627 个用例，2626 通过、1 跳过）可用 `.venv\Scripts\python.exe -m pytest -q` 运行。
+
+### 理解与检索（可选配置）
+
+理解前置默认开启，可使用独立的辅助模型与视觉端点；联网查询需要配置受支持的 Gemini Google Search grounding 端点。`WEB_SEARCH_ENABLED=0` 可关闭公开联网查询。检索没有找到依据时不应当作已核实事实。配置细节见 [操作手册](docs/操作手册.md)。
 
 ### B 站和微博监听（可选）
 
-在 `.env.prod` 填写 `BILI_UID`、`WEIBO_UID`，留空的账号不启动监听。先启动 [RSSHub](https://github.com/DIYgod/RSSHub)，再启动 bot。默认 `RSSHUB_BASE_URL=http://127.0.0.1:1200`，也可改成受信任实例的根地址。
+在 `.env.prod` 填写 `BILI_UID`、`WEIBO_UID`，留空的账号不启动监听。本机启动器使用项目同级目录 `rsshub-local` 下已构建的 [RSSHub](https://github.com/DIYgod/RSSHub) 和其中的 `runtime/package/bin/node.exe`，无需再单独启动。默认 `RSSHUB_BASE_URL=http://127.0.0.1:1200`，也可改成受信任实例的根地址。
 
 本机自建可使用 Node.js 26.13 和 pnpm。在 RSSHub 仓库运行 `pnpm install --frozen-lockfile`、`pnpm build`，设置环境变量 `LISTEN_INADDR_ANY=false`、`CACHE_TYPE=memory`、`CACHE_EXPIRE=90`，再运行 `pnpm start`。缓存单位为秒。
 
 - B 站直播沿用原 API 和 `BILI_INTERVAL`（默认 60 秒）。动态单独请求 `/bilibili/user/dynamic/{uid}?format=json`，基础间隔至少 120 秒。RSSHub 失败时回退原动态接口。置顶标记和换图仍由原接口确认，约每 5 分钟检查，周表公告触发立即刷新。
 - 微博请求 `/weibo/user/{uid}?format=json`，`PUSH_INTERVAL` 默认 180 秒，基础间隔至少 120 秒。公开内容无需手填 Cookie。仅登录可见的内容和平台风控可能限制访问。RSSHub 失败时，有 `WEIBO_COOKIE` 就走原接口，否则保留状态等下一轮。bot 不向 RSSHub 传递平台 Cookie。
+- 首次解析到有效动态时显示「RSSHub 接入成功」，故障恢复后显示「RSSHub 已恢复」。连续回退成功时每 15 分钟最多提醒一次，轮询频率不变。
 - 各路独立轮询并带随机抖动。启动时只对齐最新 ID，沿用 `data/bili_state.json`、`data/weibo_state.json`，无需删除或迁移。每轮仍只处理最新一条，停机期间不补发。
 
 ## 人格蒸馏流水线
@@ -116,9 +121,9 @@ Tips：人格蒸馏的处理主要在前期，目前还在稳定功能与提高�
 
 ```
 bot.py                  # 启动入口
-src/plugins/chatbot/    # 运行时核心（50 个模块）
+src/plugins/chatbot/    # 运行时核心（58 个模块）
   core / chat_window / retrieval / routing / injection_registry
-  memory_v2 / event_memory / daily_memory / session_memory / group_memory
+  memory_v2 / memory_lifecycle / event_memory / daily_memory / session_memory / group_memory
   context_probe / vision / voice / bili_bridge / weibo_bridge / proactive
 persona/                # 人格与事实：骨架 + 24 个注入块 + 2 份决策表
 scripts/                # 离线工具箱：run_tool.py + 74 个运维脚本
@@ -163,11 +168,14 @@ docs/                   # 6 份正文 + 历史存档区
 | V13.4 | 动态优先 RSSHub，公开微博免手填 Cookie，直播独立轮询，保留置顶周表检测。（12-16） |
 | V13.5 | B 站置顶周表查询超时后不再逐轮重试，减少普通动态通知延迟。（12-17） |
 | V13.6 | 支持自然句子里的点歌；按序号选择规范歌单时避免曲库变化导致误播；修复 Python 3.10/3.11 路径语法兼容问题。（12-24） |
+| V14.0 | 两段式理解前置默认启用，完善上下文、按需查证和长期记忆的更新与时效；改进主动消息、私聊防循环与模型调用链。（12-24） |
 
 ## 最后
-简单的调查问卷：https://v.wjx.cn/vm/txe5Gze.aspx# 
+让模型角色扮演一个正在角色扮演的人，有一点点很好笑的感觉
+简单的调查问卷：https://v.wjx.cn/vm/txe5Gze.aspx
 
-一些想表达的内容，详见 [作者手记](ABOUT.md) 
+一些想表达的内容，详见 [作者手记](ABOUT.md)。
+
 
 
 如果你是真的就好了...

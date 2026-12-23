@@ -160,7 +160,7 @@ def _load_real(n: int) -> list:
         # ⚠️ **只取私聊**（`kind == "private"`）。踩过的坑：群聊那栏存的是
         # `昵称：内容`（多个人拼起来的），我一开始只按"长度≤40 且无换行"筛，
         # 结果把 59 条群聊当**私聊消息**喂进了 handle_chat（没传 is_group=True）——
-        # 模型看到一句以「真理X：」开头的话，却没有任何东西告诉它那是什么。
+        # 模型看到一句以「测试群友：」开头的话，却没有任何东西告诉它那是什么。
         # **内部对照仍然成立（两个条件吃同一批输入），但输入不真实 → 绝对水平不可信。**
         if (u and rec.get("kind") == "private" and len(u) <= 40 and "\n" not in u
                 and str(rec.get("session", "")).isdigit()):

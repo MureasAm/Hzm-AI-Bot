@@ -57,7 +57,7 @@ async def _render(item: dict, now: datetime.datetime) -> str:
             state_stable = inj.T("state", "stable", lines=card)
         commitment_context = _MEMORY_V2_STORE.build_commitment_context(
             user_id, task, used_ids=[])
-        daily_context = daily_memory.context(user_id) if daily_memory.enabled() else ""
+        daily_context = daily_memory.context(user_id, query=task) if daily_memory.enabled() else ""
         try:
             emotion_context = mood_note(user_id)
         except Exception:

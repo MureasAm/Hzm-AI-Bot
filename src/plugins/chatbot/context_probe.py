@@ -38,9 +38,12 @@ def _geo_url() -> str:
     return get_weather_base_url().rstrip("/") + "/geo/v2/city/lookup"
 
 
+def _date(dt: datetime) -> str:
+    return f"{dt.year}年{dt.month}月{dt.day}日"
+
+
 def _format_time(dt: datetime) -> str:
-    """8月10日 周一 21:35"""
-    return f"{dt.month}月{dt.day}日 {_WEEKDAYS[dt.weekday()]} {dt.hour:02d}:{dt.minute:02d}"
+    return f"{_date(dt)} {_WEEKDAYS[dt.weekday()]} {dt:%H:%M}"
 
 
 def message_time_prefix(timestamp: float | None) -> str:
@@ -51,7 +54,7 @@ def message_time_prefix(timestamp: float | None) -> str:
         sent_at = datetime.fromtimestamp(timestamp, _CST)
     except (TypeError, ValueError, OSError, OverflowError):
         return ""
-    return f"[北京时间 {sent_at.month}月{sent_at.day}日 {sent_at:%H:%M}] "
+    return f"[北京时间 {_date(sent_at)} {sent_at:%H:%M}] "
 
 
 def _format_current_times(dt_cn: datetime) -> str:
@@ -251,6 +254,12 @@ _TIME_HINT_RE = re.compile(
 )
 
 
+def calendar_years(now: datetime | None = None) -> str:
+    year = _cst(now).year
+    return "，".join(f"{name}是{year + offset}年" for offset, name in
+                    enumerate(("前年", "去年", "今年", "明年", "后年"), -2))
+
+
 def frame_now(now: datetime | None = None) -> str:
     """常驻 frame：日期 + 星期 + 直播状态。**不含精确时间/农历/天气**。
 
@@ -258,7 +267,7 @@ def frame_now(now: datetime | None = None) -> str:
     现成的“都凌晨了”脚本摆在模型面前（2026-10-27 定）。
     """
     dt = _cst(now)
-    date = f"{dt.month}月{dt.day}日 {_WEEKDAYS[dt.weekday()]}"
+    date = f"{_date(dt)} {_WEEKDAYS[dt.weekday()]}"
     live = _live_status_text()
     return inj.T("now", "frame", date=date, live=(f"，{live}" if live else ""))
 

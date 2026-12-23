@@ -1,5 +1,6 @@
 """材料用途与来源边界；选择通过不等于可以扩写原文没有的事实。"""
 from dataclasses import dataclass
+import re
 
 
 _SOURCE_LIMITS = {
@@ -32,6 +33,34 @@ class MaterialUse:
         # 调用方可以增加限制，不能移除来源的默认边界。
         limits = (*_SOURCE_LIMITS.get(self.source, ()), *self.limits)
         object.__setattr__(self, 'limits', tuple(dict.fromkeys(limits)))
+
+
+_SENTENCE_END = re.compile(r'[。！？!?]+[”’」』）]*|\.(?=\s|$)|\n+')
+_QUALIFICATION = re.compile(r'(?:但|不过|可是|然而|其实|实际|并非|只是|而非|而是|却|后来(?:才|澄清|承认)|更正)')
+_CONTINUATION = re.compile(r'(?:第二天|次日|明天|昨天|当天|翌日|那时|当时|那天|这时|那件事|这件事|对此|这让|这使|因此|所以|为此|否则|其中)')
+
+
+def corpus_source_excerpt(source: str, quote: str) -> str:
+    """渲染连续引文所在的原句，保留紧邻的限定和必要的指代前文。"""
+    quote = quote.strip()
+    start = source.find(quote)
+    if not quote or start < 0 or source.find(quote, start + 1) >= 0:
+        return ''
+    end = start + len(quote)
+    boundaries = [0, *(m.end() for m in _SENTENCE_END.finditer(source)), len(source)]
+    left = max(i for i, offset in enumerate(boundaries) if offset <= start)
+    right = next(i for i, offset in enumerate(boundaries) if offset >= end)
+    lo, hi = boundaries[left], boundaries[right]
+    if left and (_CONTINUATION.match(source[lo:hi].lstrip()) or
+                 _QUALIFICATION.match(source[lo:hi].lstrip())):
+        lo = boundaries[left - 1]
+    # 引文已经从句首完整引到逗号，可省去另起的话头；带转折的后半句仍须保留。
+    if (start == lo and source[end:end + 1] in ('，', ',')
+            and not _QUALIFICATION.search(source[end + 1:hi])):
+        hi = end
+    if _QUALIFICATION.match(source[boundaries[right]:].lstrip()) and right + 1 < len(boundaries):
+        hi = boundaries[right + 1]
+    return source[lo:hi].strip()
 
 
 def render_material_use(use: MaterialUse) -> str:
