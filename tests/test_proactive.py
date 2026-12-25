@@ -939,7 +939,7 @@ class TestDraftMemoryBroadcast:
     async def test_voice_tts_is_serial_and_deduped(self, monkeypatch):
         from src.plugins.chatbot import voice
 
-        cards = {"1": "卡甲", "2": "卡甲", "3": "卡乙"}
+        cards = {"1": "称呼：卡甲", "2": "称呼：卡甲", "3": "称呼：卡乙"}
         monkeypatch.setattr(proactive, "user_state_card", lambda uid: cards.get(str(uid), ""))
         client = _FakeGenClient()
         self._patch_common(monkeypatch, client)
@@ -969,3 +969,79 @@ class TestDraftMemoryBroadcast:
         wavs = dict(sends)
         assert wavs["1"] == wavs["2"] and wavs["1"] != wavs["3"]
         assert wavs["4"] == "wav:基线文案"
+
+
+class TestMemoryEligibilityAndAnchors:
+    def test_only_name_selfref_ritual_cards_are_eligible(self):
+        assert proactive._card_eligible_for_memory("称呼：测试小甲\n地点：中国北方")
+        assert proactive._card_eligible_for_memory("仪式：晚安：亲亲")
+        assert proactive._card_eligible_for_memory("灰泽满在这段私聊中的自称：小满")
+        assert not proactive._card_eligible_for_memory("地点：澳洲\n身份：学生")
+        assert not proactive._card_eligible_for_memory("相处：用户低落时先接住情绪")
+
+    def test_meaningful_personalization_needs_new_anchor(self):
+        card = "称呼：测试小甲\n仪式：晚安/睡前：要叫用户宝宝+说晚安"
+        base = "晚安晚安啦。"
+        assert proactive._meaningful_personalization("测试小甲，晚安晚安啦。", base, card) is True
+        assert proactive._meaningful_personalization("宝宝晚安，晚安晚安。", base, card) is True
+        assert proactive._meaningful_personalization("晚安晚安，灰泽满要睡啦。", base, card) is False
+        # 锚点本身就在基线里 -> 不算个性化差异
+        assert proactive._meaningful_personalization("晚安晚安啦。", base, card) is False
+
+    async def test_normal_card_skips_llm_and_uses_base(self, monkeypatch):
+        monkeypatch.setattr(proactive, "user_state_card", lambda uid: "地点：澳洲")
+        client = _FakeGenClient()
+        monkeypatch.setattr(proactive, "_generation_clients", lambda: (client, None))
+        monkeypatch.setattr(proactive, "append_bot_message", lambda *a: None)
+        monkeypatch.setattr(proactive, "_record_delivery", lambda *a, **k: None)
+        draft = proactive.ProactiveDraft(content="今天发了个动态", source="B站", understanding="要点")
+        bot = _FakeBot()
+        await proactive.broadcast_proactive(
+            bot, [1], proactive.ProactiveText("基线文案", draft))
+        assert client.calls == 0
+        assert bot.sent[0][1].extract_plain_text() == "基线文案"
+
+    async def test_pipeline_tts_starts_before_slow_llm_finishes(self, monkeypatch):
+        from src.plugins.chatbot import voice
+
+        cards = {"1": "称呼：快甲", "2": "称呼：慢乙"}
+        monkeypatch.setattr(proactive, "user_state_card", lambda uid: cards.get(str(uid), ""))
+        monkeypatch.setattr(proactive, "append_bot_message", lambda *a: None)
+        monkeypatch.setattr(proactive, "_record_delivery", lambda *a, **k: None)
+        released = asyncio.Event()
+        fast_synth_done = asyncio.Event()
+
+        class _Client:
+            def __init__(self):
+                self.chat = self
+                self.completions = self
+
+            async def create(self, **kwargs):
+                prompt = kwargs["messages"][-1]["content"]
+                if "称呼：慢乙" in prompt:
+                    await released.wait()
+                    text = "慢乙，灰泽满在做苹果糖哦。"
+                else:
+                    text = "快甲，灰泽满在做苹果糖哦。"
+                return SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content=text), finish_reason="stop")])
+
+        async def fake_synth(text):
+            if "快甲" in text:
+                fast_synth_done.set()
+            return f"wav:{text}"
+
+        async def fake_send_file(bot, uid, is_private, wav):
+            return True
+
+        monkeypatch.setattr(proactive, "_generation_clients", lambda: (_Client(), None))
+        monkeypatch.setattr(voice, "synthesize_voice", fake_synth)
+        monkeypatch.setattr(voice, "send_voice_file", fake_send_file)
+        draft = proactive.ProactiveDraft(content="今天发了个动态", source="B站", understanding="要点")
+        task = asyncio.create_task(proactive.broadcast_proactive(
+            _FakeBot(), [1, 2], proactive.ProactiveText("基线文案", draft), voice=True))
+        await asyncio.wait_for(fast_synth_done.wait(), timeout=1.0)
+        assert not released.is_set(), "快卡的 TTS 应在慢卡 LLM 完成前开始"
+        released.set()
+        stats = await task
+        assert stats["voice"] == 2

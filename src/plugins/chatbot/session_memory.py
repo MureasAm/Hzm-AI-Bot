@@ -327,11 +327,11 @@ def mood_note(user_id: str) -> str:
 
 def _scene_note(is_group: bool, group_addressed: bool) -> str:
     if not is_group:
-        return "这是私聊：用户在对灰泽满说话。"
+        return "这是 QQ 私聊场景（一对一）：只有当前用户和灰泽满两个人，用户在对灰泽满说话。"
     if group_addressed:
-        return ("这是 QQ 群聊：本批有人点名/引用/@ 灰泽满。被点名的那句是在跟她说，"
+        return ("这是 QQ 群聊场景（多人在场）：本批有人点名/引用/@ 灰泽满。被点名的那句是在跟她说，"
                 "其他群友的话仍可能是互相在聊。")
-    return ("这是 QQ 群聊：本批没有人点名/@/引用灰泽满。群友之间的「你/他/她」可能指别的群友；"
+    return ("这是 QQ 群聊场景（多人在场）：本批没有人点名/@/引用灰泽满。群友之间的「你/他/她」可能指别的群友；"
             "不要把话题理解成关于她，也不要写成发生在她身上。")
 
 

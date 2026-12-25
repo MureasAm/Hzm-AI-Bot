@@ -44,10 +44,10 @@ NoneBot2 + OneBot v11(NapCat) 的"灰泽满"人格聊天机器人。核心是**�
 
 ## 文件地图（详见 docs/地图.md）
 - **一条消息的链路**（改之前先认路，跳过这步最容易改错地方）：
-  `__init__._handle_chat` → `chat_window.enqueue` → 读秒窗口 → `_flush`(图片转 data URI，不再读图/私聊归纳) → `core.handle_chat` → **理解前置 U**（文字+图片一起理解、写会话状态、按需查百科/联网；`preunderstanding.py`，`PREUNDERSTANDING=0` 回退旧 probe/看图链）→ `build_message_list`(17 段注入，含【供灰泽满回复的对话理解】) → `generate_reply` → `clean_reply` → `split_reply` → `_send`
+  `__init__._handle_chat` → `chat_window.enqueue` → 读秒窗口 → `_flush`(图片转 data URI，不再读图/私聊归纳) → `core.handle_chat` → **理解前置 U**（文字+图片一起理解、写会话状态、按需查百科/联网；`preunderstanding.py`，`PREUNDERSTANDING=0` 回退旧 probe/看图链）→ `build_message_list`(按条件注入，含【供灰泽满回复的对话理解】) → `generate_reply` → `clean_reply` → `split_reply` → `_send`
   （语音优先：`clean_reply` 后先 `should_voice`→`send_voice`，成功就不走文字分段；每轮 U 的结构化结果落 `data/understanding_trace.jsonl`）
-- 运行时核心：`src/plugins/chatbot/`（core 主循环 / chat_window 读秒窗口 / **preunderstanding 理解前置 U（GLM→deepseek，文字+图片）** / retrieval 两路 RRF+两路直达 / reply_style 纯函数 / routing 梗库+行为分类 / persona 加载 / **memory_v2 长期记忆（2026-10-10 转正）** + memory|session_memory|group_memory / voice 语音 / bili_bridge|weibo_bridge 联动 / context_probe 感知 / vision 旧看图（聊天已并入 U） / rag 向量 / config 客户端 / constants 常量★）
-- 人格数据：`persona/`（**injection/ = 24 个注入块，一块一个文件夹**，块里的 block.json 写着段头/文案/来源/时机；
+- 运行时核心：`src/plugins/chatbot/`（core 主循环 / chat_window 读秒窗口 / **preunderstanding 理解前置 U（GLM→deepseek→辅助链第二层池，文字+图片）** / retrieval 两路 RRF+两路直达 / reply_style 纯函数 / routing 梗库+行为分类 / persona 加载 / **memory_v2 长期记忆（2026-10-10 转正）** + memory|session_memory|group_memory / voice 语音 / bili_bridge|weibo_bridge 联动 / context_probe 感知 / vision 旧看图（聊天已并入 U） / rag 向量 / config 客户端 / constants 常量★）
+- 人格数据：`persona/`（**injection/ 按 V14 主回复首次出现位置排列**，稳定数据目录保留；状态与理解的子目录存复用/兼容片段。实际注入顺序见 persona/injection/README.md 与 core.build_message_list；
   core=骨架；world/legendary.json 不进提示词；media=表情包。`behavior/` `speech/` `core/traits|styles` 已分别于 2026-10-16 / 10-04 删除）
 - 长期记忆：`memory_v2.py`（**类型化条目，2026-10-10 起正位**：真实聊天重建 + 运行时写入/注入；
   临时关掉设 `MEMORY_V2_SHADOW=0` / `MEMORY_V2_INJECT=0`）。**v1 已于 2026-10-12 整个删除**
@@ -62,7 +62,7 @@ NoneBot2 + OneBot v11(NapCat) 的"灰泽满"人格聊天机器人。核心是**�
 - `docs/操作手册.md` —— 要动手时怎么做：跑/测、加直播素材、写 behaviors、问题驱动、抽查、脚本总表
 - `docs/评测与实验.md` —— 量过什么、结论是什么、哪些结论已作废
 - `docs/数据迭代.md` —— **用聊天记录做数据迭代**：注入块→文件映射、日志、每个文件的评测指标、每周流程、候选格式与验收
-- `docs/两段式-理解层设计.md` —— **草案**：第一段"理解层"该输出什么（字段表 + 每个字段的消费者 + 形态约束 + 分期闸门）。
+- `docs/历史/两段式-理解层设计.md` —— **历史草案**：第一段"理解层"该输出什么（字段表 + 每个字段的消费者 + 形态约束 + 分期闸门）。
   **它不写现状**；落地后的验证结论记在 `评测与实验.md`。
 - `docs/历史/` —— **存档，别按它改回去**：
   - `docs/历史/已删机制登记.md` —— ★★ 每个被删机制**为什么删、实测数据是什么**

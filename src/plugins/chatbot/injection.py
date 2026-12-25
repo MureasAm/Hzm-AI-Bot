@@ -1,28 +1,9 @@
-"""注入块的加载与渲染：24 块，一块一个文件夹。
+"""V14 注入模板加载与渲染。
 
-## 为什么有它
-
-在 2026-10-16 之前，**「一个注入块」这个概念在代码里根本不存在**——它是
-`core.build_message_list` 里几十个 `append` 的副产物。文案散在四个 py 文件
-（core / memory_v2 / session_memory / context_probe），数据散在 persona 的
-world/behavior 两个目录。想看"第 7 块到底注了什么"得同时翻三处；骨架里说
-`【行为指令】`、代码里叫`【当前情境下的行为指令】`这种脱节就是这么来的
-（改名时只改了骨架，代码那边没人知道）。
-
-现在：`persona/injection/<序号_块名>/` 一个文件夹 = 一个注入块，
-里面 `block.json` 装着**段头 + 文案模板 + 它从哪拿内容 + 什么时候注**。
-目录名的序号**就是注入顺序**（顺序是有讲究的：情绪紧挨用户消息、当前时间放最后
-是为了前缀缓存），所以顺序的唯一真值也是文件夹名，不再散在 append 的先后里。
-
-## 这个模块只做「取文案」
-
-**什么时候注、注哪条变体、参数从哪来，仍然由调用方决定**。这样"文字"和"逻辑"
-各归各：改一句话不用碰代码，改判断不用碰文案。
-
-## 加一块要做什么
-
-建一个 `NN_块名/` 文件夹，里面放 `block.json`，然后让调用方在合适的时机
-`inj.T("块名", 键, **参数)`。`_readme` 写清楚这块管什么、别把什么写进来。
+主目录按正常主回复的首次出现位置排列；旧数据路径保持稳定。
+状态和理解下的子目录是动态段复用/兼容片段。order 仅用于目录清单；
+实际 messages 顺序由 core.build_message_list 与 handle_chat 决定。
+文案仍按稳定 block id + key 加载，不依赖目录名或序号。
 """
 import json
 
@@ -33,7 +14,7 @@ _raw_cache: dict = {}
 
 
 def load_blocks() -> dict:
-    """扫描 `persona/injection/`，返回 {id: block}；**按文件夹名排序**（序号即顺序）。
+    """扫描 `persona/injection/`，返回 {id: block}；加载主块及一层子片段。
 
     文件坏掉/缺 `id` 的块会被跳过而不是抛异常——**注入链不能因为一个块写坏了就整条挂掉**。
     真正的检查交给 `tests/test_injection.py`，那里会红。
@@ -43,18 +24,15 @@ def load_blocks() -> dict:
         return _blocks_cache
     blocks: dict = {}
     if INJECTION_DIR.exists():
-        for d in sorted(INJECTION_DIR.iterdir(), key=lambda p: p.name):
-            if not d.is_dir():
-                continue
-            p = d / BLOCK_FILE
-            if not p.exists():
-                continue
+        for p in sorted((*INJECTION_DIR.glob(f"*/{BLOCK_FILE}"),
+                         *INJECTION_DIR.glob(f"*/*/{BLOCK_FILE}"))):
+            d = p.parent
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(data, dict) and data.get("id"):
-                data.setdefault("dir", d.name)
+                data.setdefault("dir", d.relative_to(INJECTION_DIR).as_posix())
                 blocks[data["id"]] = data
     _blocks_cache = blocks
     return blocks
@@ -69,7 +47,7 @@ def block(block_id: str) -> dict:
 
 
 def order() -> list:
-    """按注入顺序返回块 id。"""
+    """按目录展示顺序返回块 id（实际消息由 core 组装）。"""
     return sorted(load_blocks(), key=lambda k: load_blocks()[k].get("order", 999))
 
 
@@ -129,11 +107,13 @@ def system_prompt() -> str:
 
 
 def overview() -> str:
-    """把 24 块列成一页——给人看「到底注入了什么」。"""
-    lines = ["序号  块名                何时注入", "-" * 68]
+    """列出主模板和复用/兼容片段及实际位置。"""
+    lines = ["展示序  路径  块名  何时注入 / 实际位置", "-" * 68]
     for bid in order():
         b = load_blocks()[bid]
-        lines.append(f"{b.get('order', '?'):>3}  {b.get('title', bid):<18} {b.get('when', '')}")
+        lines.append(f"{b.get('order', '?'):>3}  {b['dir']}  {b.get('title', bid)}  {b.get('when', '')}")
+        if b.get("placement"):
+            lines.append("     " + b["placement"])
     return "\n".join(lines)
 
 

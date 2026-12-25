@@ -260,7 +260,9 @@ class _ChainCompletions:
     """
 
     def __init__(self, layers, cooldown=None, *, randomized=False,
-                 pool_size: int = 0, pool_budget=None, fallback_budget=None, vision_pool=False,
+                 pool_size: int = 0, pool_budget=None, fallback_budget=None,
+                 fallback_pool_size: int = 0, fallback_pool_start: int | None = None,
+                 vision_pool=False,
                  total_limit=None, model_limit=None, slots=None, timeout_message=None):
         self._vision_pool = vision_pool
         self._slots = slots if slots is not None else aux_runtime.slots
@@ -294,6 +296,12 @@ class _ChainCompletions:
         # 辅助模型池（2026-12-13）：前 `pool_size` 层是池内模型（健康度优先、池内全部
         # 试完才动后面的），其余层是 `AUX_FALLBACK*`。两段各有独立时间预算。
         self._pool_size = max(0, min(int(pool_size or 0), len(self._layers)))
+        start = self._pool_size if fallback_pool_start is None else int(fallback_pool_start)
+        self._fallback_pool_start = max(self._pool_size, min(start, len(self._layers)))
+        self._fallback_pool_size = max(
+            0, min(int(fallback_pool_size or 0),
+                   len(self._layers) - self._fallback_pool_start))
+        self._fallback_pool_end = self._fallback_pool_start + self._fallback_pool_size
         self._pool_budget = float(_AUX_POOL_BUDGET_SEC if pool_budget is None else pool_budget)
         self._fallback_budget = float(
             _AUX_FALLBACK_BUDGET_SEC if fallback_budget is None else fallback_budget)
@@ -386,17 +394,24 @@ class _ChainCompletions:
 
         全挂时按**冷却最早到期**排，同一层同一时刻只放一个请求（`_probing`）——
         群聊一轮十几路并发，不该同时撞同一个刚恢复的层。
+        有第二层模型池时，池内层打乱后按健康度排序，只在走到该段时才随机分担。
         """
         now = time.monotonic()
-        alive = []
-        for i, l in enumerate(self._layers):
+        def _alive_one(i):
             if now < self._down_until.get(i, 0.0):
-                continue
-            if i in self._probe_pending and i in self._probing:
-                continue          # 半开探测已被别的并发请求占用
-            alive.append((i, l))
-        if alive:
-            return alive
+                return False
+            return not (i in self._probe_pending and i in self._probing)
+
+        before = [i for i in range(0, self._fallback_pool_start) if _alive_one(i)]
+        fb = [i for i in range(self._fallback_pool_start, self._fallback_pool_end)
+              if _alive_one(i)]
+        if fb:
+            random.shuffle(fb)
+            fb.sort(key=lambda i: self._consecutive.get(i, 0) + self._slow.get(i, 0))
+        after = [i for i in range(self._fallback_pool_end, len(self._layers))
+                 if _alive_one(i)]
+        if before or fb or after:
+            return [(i, self._layers[i]) for i in before + fb + after]
         order = sorted(range(len(self._layers)),
                        key=lambda i: self._down_until.get(i, 0.0))
         for i in order:
@@ -429,7 +444,15 @@ class _ChainCompletions:
         # 健康度优先：失败计入 `_consecutive`，我们自己掐断的计入 `_slow`。
         pool.sort(key=lambda i: self._consecutive.get(i, 0) + self._slow.get(i, 0))
         plan = [(i, True) for i in pool]
-        plan += [(i, False) for i in self._alive(range(pool_n, len(self._layers)))]
+        # 第二层模型池（AUX_FALLBACK_POOL_SIZE）：同一层里随机分担 + 健康度排序，
+        # 试完再走后面的顺序兜底端点（如官方 DeepSeek）。不占第一层池的并发槽。
+        fb_pool = self._alive(range(self._fallback_pool_start, self._fallback_pool_end))
+        if fb_pool:
+            random.shuffle(fb_pool)
+            fb_pool.sort(key=lambda i: self._consecutive.get(i, 0) + self._slow.get(i, 0))
+        plan += [(i, False) for i in fb_pool]
+        plan += [(i, False) for i in self._alive(
+            range(self._fallback_pool_end, len(self._layers)))]
         if plan:
             return plan
         # 全在冷却：照 `_pick` 的老规矩先探冷却最早到期的那一个（池内优先）。
@@ -834,6 +857,7 @@ def _get_aux_clients():
             # 预算每次建客户端时读一次（改 .env.prod 后重启生效）
             pool_budget=_budget_sec("AUX_POOL_BUDGET_SEC", _AUX_POOL_BUDGET_SEC),
             fallback_budget=fallback_budget,
+            fallback_pool_size=int(_budget_sec("AUX_FALLBACK_POOL_SIZE", 0)),
         ),
         _mk_client(zhipu_api_key, ZHIPU_BASE_URL),
     )
@@ -945,7 +969,8 @@ _understanding_clients_cache = None
 
 
 def _get_understanding_clients():
-    """理解前置专用链：GLM 优先，超时/失败降级到主回复链的 deepseek。
+    """理解前置专用链：GLM 优先，超时/失败降级到主回复链的 deepseek；
+    专用链全挂后再借用辅助链第二层模型池（AUX_FALLBACK_POOL_SIZE），池后接顺序兜底端点。
 
     独立于主链/辅助链/回复链：只影响 U，不改其他调用的模型和兜底。
     可用环境变量覆盖：
@@ -979,7 +1004,26 @@ def _get_understanding_clients():
     if fallback_model and fallback_model != primary_model:
         layers.append((_mk_client(fallback_key, fallback_base),
                        fallback_model, fallback_model, MODEL_EXTRA_PARAMS.get(fallback_model)))
-    _understanding_clients_cache = _ClientProxy(layers[0][0], layers)
+    # 借用辅助链的第二层模型池（AUX_FALLBACK_POOL_SIZE + AUX_FALLBACK1/2…）：
+    # 先走完 GLM → deepseek 专用链，专用链全挂了再进这个共享池，最后才到池后的顺序兜底。
+    shared_start = len(layers)
+    shared_pool_size = 0
+    try:
+        shared_pool_size = max(0, int(_budget_sec("AUX_FALLBACK_POOL_SIZE", 0)))
+    except Exception:
+        shared_pool_size = 0
+    if shared_pool_size > 0:
+        shared = _more_endpoints(cfg, "aux_")
+        if shared:
+            shared_pool_size = min(shared_pool_size, len(shared))
+            for key, base, model, label in shared:
+                layers.append((_mk_client(key, base), model, label,
+                               MODEL_EXTRA_PARAMS.get(model)))
+        else:
+            shared_pool_size = 0
+    _understanding_clients_cache = _ClientProxy(
+        layers[0][0], layers, fallback_pool_start=shared_start,
+        fallback_pool_size=shared_pool_size)
     return _understanding_clients_cache
 
 
@@ -1117,6 +1161,13 @@ def _record_usage(tag: str, resp, *, served_by: str | None = None) -> None:
         pass
 
 
+_UPSTREAM_ERROR_TEXT_RE = re.compile(
+    r"(?:The prompt could not be submitted|Generative AI Prohibited Use policy"
+    r"|send feedback\]\(https://ai\.google\.dev|upstream request failed|Error code:\s*\d{3})",
+    re.IGNORECASE,
+)
+
+
 def extract_chat_content(resp) -> str:
     """从 chat completion 响应里安全取正文；取不到就抛一个**看得懂**的错误。
 
@@ -1140,6 +1191,8 @@ def extract_chat_content(resp) -> str:
     if content is None:
         raise RuntimeError(f"LLM 响应 content 为 None（finish_reason={finish}）")
     text = strip_reasoning_prefix(content)
+    if _UPSTREAM_ERROR_TEXT_RE.search(text):
+        raise RuntimeError("LLM 响应正文是上游报错/拦截文本")
     if not text:
         if content.strip():
             raise RuntimeError(f"LLM 响应思考标记后无可用正文（finish_reason={finish}）")
@@ -1200,7 +1253,9 @@ def _vision_backup():
     """只允许显式开启的 Gemini 备用端点接收图片。"""
     if get_flag("VISION_FALLBACK_TO_GEMINI").strip().lower() not in ("1", "true", "yes", "on"):
         return None
-    budget = _budget_sec("AUX_FALLBACK_BUDGET_SEC", _AUX_FALLBACK_BUDGET_SEC)
+    aux_budget = _budget_sec("AUX_FALLBACK_BUDGET_SEC", _AUX_FALLBACK_BUDGET_SEC)
+    # 视觉备用沿用文本备用总预算的开关，但默认只等 30s（AUX 备用段扩容到 90s 不应拖长识图）
+    budget = min(aux_budget, _budget_sec("VISION_FALLBACK_BUDGET_SEC", 30.0)) if aux_budget > 0 else 0.0
     model = get_config("aux_fallback1_model", "")
     key = get_config("aux_fallback1_api_key")
     base = get_config("aux_fallback1_api_base")

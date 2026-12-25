@@ -10,6 +10,7 @@
 （见 core.summarize_forward）。这里测的是取回之后、摘要之前的解析层。
 """
 from types import SimpleNamespace
+import json
 
 import nonebot  # noqa: F401  （conftest 已 init，这里只为类型导入稳妥）
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
@@ -35,6 +36,15 @@ class TestFlatten:
         assert _flatten_forward_content(None) == ""
         assert _flatten_forward_content(12345) == ""
         assert _flatten_forward_content([{"type": "video", "data": {}}]) == ""
+
+    def test_share_card_in_forward_is_readable(self):
+        card = {"meta": {"detail_1": {
+            "title": "哔哩哔哩", "desc": "纸飞机能飞多远",
+            "qqdocurl": "https://b23.tv/abc",
+        }}}
+        segs = [{"type": "json", "data": {"data": json.dumps(card, ensure_ascii=False)}}]
+        out = _flatten_forward_content(segs)
+        assert "纸飞机能飞多远" in out and "b23.tv/abc" in out
 
 
 class TestRender:
@@ -114,6 +124,9 @@ class TestUnrecognizedSegmentsNotDropped:
         self.enqueued = []
         monkeypatch.setattr(pkg.chat_window, "enqueue",
                             lambda *a, **k: self.enqueued.append((a, k)) or None)
+        async def _no_fetch(_text):
+            return ""
+        monkeypatch.setattr(pkg.video_info, "prefetch", _no_fetch)
 
     async def _run(self, msg):
         await pkg._handle_chat(bot=SimpleNamespace(), event=_event(msg))
@@ -137,6 +150,49 @@ class TestUnrecognizedSegmentsNotDropped:
         await self._run(Message([MessageSegment("video", {"file": "x.mp4"})]))
         assert len(self.enqueued) == 1
         assert "视频" in self.enqueued[0][0][2]
+
+    @pytest.mark.asyncio
+    async def test_bili_miniapp_card_is_parsed(self):
+        card = {
+            "app": "com.tencent.miniapp_01",
+            "prompt": "[QQ小程序]哔哩哔哩",
+            "meta": {"detail_1": {
+                "title": "哔哩哔哩", "desc": "纸飞机能飞多远",
+                "url": "m.q.qq.com/a/s/abc", "qqdocurl": "https://b23.tv/abc",
+            }},
+        }
+        await self._run(Message([MessageSegment(
+            "json", {"data": json.dumps(card, ensure_ascii=False)})]))
+        text = self.enqueued[0][0][2]
+        assert "纸飞机能飞多远" in text
+        assert "https://b23.tv/abc" in text
+        assert "没能解析出来" not in text
+
+    @pytest.mark.asyncio
+    async def test_news_card_uses_jump_url(self):
+        card = {"app": "com.tencent.structmsg", "meta": {"news": {
+            "title": "视频标题", "desc": "UP主：某人",
+            "jumpUrl": "https://www.bilibili.com/video/BV1xx",
+        }}}
+        await self._run(Message([MessageSegment(
+            "json", {"data": json.dumps(card, ensure_ascii=False)})]))
+        text = self.enqueued[0][0][2]
+        assert "视频标题" in text and "https://www.bilibili.com/video/BV1xx" in text
+
+    @pytest.mark.asyncio
+    async def test_card_with_text_keeps_both(self):
+        card = {"meta": {"news": {"title": "视频标题", "jumpUrl": "https://b23.tv/x"}}}
+        await self._run(Message([
+            MessageSegment.text("看这个"),
+            MessageSegment("json", {"data": json.dumps(card, ensure_ascii=False)}),
+        ]))
+        text = self.enqueued[0][0][2]
+        assert "看这个" in text and "视频标题" in text
+
+    @pytest.mark.asyncio
+    async def test_malformed_card_json_falls_back_to_placeholder(self):
+        await self._run(Message([MessageSegment("json", {"data": "not json"})]))
+        assert "没能解析出来" in self.enqueued[0][0][2]
 
     @pytest.mark.parametrize("user_id,sender_id,is_incoming", [
         (20000, 10000, False),

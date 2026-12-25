@@ -506,6 +506,57 @@ async def _generate_expression(client, draft: ProactiveDraft,
     return ensure_trailing_emoji(out, draft.content)
 
 
+_MEMORY_ANCHOR_STOP = {
+    "用户", "自己", "灰泽满", "称呼", "仪式", "晚安", "早安", "每天", "以后",
+    "一起", "一下", "要睡", "睡觉", "睡前", "好梦", "准备", "说的",
+}
+
+
+def _card_eligible_for_memory(card: str) -> bool:
+    """只有含称呼/自称/仪式的高价值卡才值得逐人调模型。
+
+    纯地点、身份、相处偏好卡在主动短句里几乎不会被用到，只会多一次调用和 TTS。
+    """
+    for ln in (card or "").splitlines():
+        if ln.startswith("称呼：") or ln.startswith("仪式：") or "自称：" in ln:
+            return True
+    return False
+
+
+def _memory_anchors(card: str) -> set[str]:
+    anchors: set[str] = set()
+    for ln in (card or "").splitlines():
+        if ln.startswith("称呼："):
+            for part in re.split(r"[、,，/]", ln[len("称呼："):]):
+                p = part.strip()
+                if p:
+                    anchors.add(p)
+        elif "自称：" in ln:
+            v = ln.split("自称：", 1)[1].strip()
+            if v:
+                anchors.add(v)
+        elif ln.startswith("仪式："):
+            v = ln[len("仪式："):]
+            for w in re.findall(r"[A-Za-z]{2,}", v):
+                anchors.add(w.lower())
+            clean = re.sub(r"[^\u4e00-\u9fff0-9A-Za-z]", "", v)
+            for i in range(len(clean) - 1):
+                bg = clean[i:i + 2]
+                if bg not in _MEMORY_ANCHOR_STOP:
+                    anchors.add(bg.lower())
+    return anchors
+
+
+def _meaningful_personalization(out: str, base: str, card: str) -> bool:
+    """生成句里真的用到了记忆锚点（且基线里没有）才采用，否则复用基线。"""
+    out_s, base_s = (out or "").strip(), (base or "").strip()
+    if not out_s or out_s == base_s:
+        return False
+    out_l, base_l = out_s.lower(), base_s.lower()
+    return any(a and a.lower() in out_l and a.lower() not in base_l
+               for a in _memory_anchors(card))
+
+
 def _record_delivery(user_id, text: str, *, modality: str = "text", response=None) -> None:
     message_id = str(response.get("message_id") or "") if isinstance(response, dict) else ""
     reply_evidence.record_part(str(user_id), uuid4().hex, 0, text,
@@ -677,32 +728,73 @@ async def broadcast_proactive(bot, targets, text: str,
               f"失败 {stats['failed']}（并发 {concurrency}{extra}）")
         return stats
 
-    # ---- 有 draft：记忆卡 → 逐卡表达（限并发）→ 语音串行合成 → 发送 ----
+    # ---- 有 draft：高价值记忆卡逐卡表达 → 流水线语音合成 → 发送 ----
     cards = await asyncio.to_thread(lambda: {uid: user_state_card(uid) for uid in ids})
     plain_ids = [uid for uid in ids if not cards.get(uid)]
     card_ids = [uid for uid in ids if cards.get(uid)]
+    eligible_ids = [uid for uid in card_ids if _card_eligible_for_memory(cards[uid])]
+    skipped_ids = [uid for uid in card_ids if uid not in set(eligible_ids)]
 
     tasks: list[asyncio.Task] = []
     base_wav, base_spoken = (None, "")
     if voice:
         base_wav, base_spoken = await synth_for(base_text)
-    # 无记忆的用户立刻用基线文案发走，不等待个性化生成
-    for uid in plain_ids:
+    # 无记忆卡 / 普通卡（只有地点、身份、相处等）直接用基线文案发走，
+    # 不为它们调模型，也不多合成 TTS。
+    for uid in plain_ids + skipped_ids:
         tasks.append(asyncio.create_task(deliver_one(uid, base_text, base_wav, base_spoken)))
 
-    # 同一张记忆卡只调一次模型；同卡的多个用户共享同一句
+    # 同一张高价值卡只调一次模型；同卡的多个用户共享同一句
     card_groups: dict[str, list[str]] = {}
-    for uid in card_ids:
+    for uid in eligible_ids:
         card_groups.setdefault(cards[uid], []).append(uid)
 
     reply_client, _ = _generation_clients()
     llm_sem = asyncio.Semaphore(memory_concurrency)
-    card_texts: dict[str, str] = {}
     fallback_groups = 0
+    rejected_groups = 0
+    accepted_groups = 0
     base_messages = _expression_messages(draft, _expression_prompt(draft)) if card_groups else None
 
-    async def gen_card(card: str) -> None:
-        nonlocal fallback_groups
+    # TTS 串行 worker + 文案去重：LLM 一产出就排队合成，不等所有卡都生成完
+    tts_queue: asyncio.Queue = asyncio.Queue()
+    tts_results: dict[str, asyncio.Future] = {}
+    base_future = asyncio.get_running_loop().create_future()
+    base_future.set_result((base_wav, base_spoken))
+    tts_results[base_text] = base_future
+
+    async def tts_worker() -> None:
+        while True:
+            msg = await tts_queue.get()
+            try:
+                if msg is None:
+                    return
+                fut = tts_results.get(msg)
+                if fut is not None and fut.done():
+                    continue
+                try:
+                    if msg == base_text and base_wav:
+                        wav, spoken = base_wav, base_spoken
+                    else:
+                        wav, spoken = await synth_for(msg)
+                except Exception as e:
+                    print(f"⚠️ 主动记忆语音合成异常（改发文字）: {type(e).__name__}: {e}")
+                    wav, spoken = None, ""
+                if fut is not None and not fut.done():
+                    fut.set_result((wav, spoken))
+            finally:
+                tts_queue.task_done()
+
+    def tts_future(msg: str) -> asyncio.Future:
+        fut = tts_results.get(msg)
+        if fut is None:
+            fut = asyncio.get_running_loop().create_future()
+            tts_results[msg] = fut
+            tts_queue.put_nowait(msg)
+        return fut
+
+    async def process_group(card: str, uids: list[str]) -> None:
+        nonlocal fallback_groups, rejected_groups, accepted_groups
         async with llm_sem:
             try:
                 out = await asyncio.wait_for(
@@ -713,33 +805,33 @@ async def broadcast_proactive(bot, targets, text: str,
             except Exception as e:
                 print(f"⚠️ 主动记忆表达失败（回退共享文案）: {type(e).__name__}: {e}")
                 out = None
-            if not out:
-                fallback_groups += 1
-                out = base_text
-            card_texts[card] = out
+        if not out:
+            fallback_groups += 1
+            msg = base_text
+        elif not _meaningful_personalization(out, base_text, card):
+            rejected_groups += 1
+            msg = base_text
+        else:
+            accepted_groups += 1
+            msg = out
+        if voice:
+            wav, spoken = await tts_future(msg)
+        else:
+            wav, spoken = None, ""
+        for uid in uids:
+            tasks.append(asyncio.create_task(deliver_one(uid, msg, wav, spoken)))
 
-    await asyncio.gather(*(gen_card(card) for card in card_groups))
-
-    uid_text = {uid: card_texts.get(cards[uid], base_text) for uid in card_ids}
-    unique_msgs = list(dict.fromkeys(uid_text.values()))
-    if voice:
-        for msg in unique_msgs:
-            if msg == base_text and base_wav:
-                wav, spoken = base_wav, base_spoken
-            else:
-                wav, spoken = await synth_for(msg)
-            for uid in card_ids:
-                if uid_text[uid] == msg:
-                    tasks.append(asyncio.create_task(deliver_one(uid, msg, wav, spoken)))
-    else:
-        for uid in card_ids:
-            tasks.append(asyncio.create_task(deliver_one(uid, uid_text[uid], None, "")))
-
+    worker = asyncio.create_task(tts_worker()) if (voice and card_groups) else None
+    if card_groups:
+        await asyncio.gather(*(process_group(card, uids) for card, uids in card_groups.items()))
+    if worker is not None:
+        tts_queue.put_nowait(None)
+        await worker
     if tasks:
         await asyncio.gather(*tasks)
-    extra = f"，记忆表达 {len(card_groups)} 组/{len(card_ids)} 人"
-    if fallback_groups:
-        extra += f"（{fallback_groups} 组回退共享文案）"
+    extra = (f"，高价值卡 {len(card_groups)} 组/{len(eligible_ids)} 人"
+             f"（采用 {accepted_groups}，无记忆锚点回退 {rejected_groups}，失败回退 {fallback_groups}）"
+             f"，普通卡 {len(skipped_ids)} 人走基线")
     print(f"[主动] 广播 {stats['total']} 人：语音 {stats['voice']} / 文字 {stats['text']} / "
           f"失败 {stats['failed']}（并发 {concurrency}，记忆并发 {memory_concurrency}{extra}）")
     return stats

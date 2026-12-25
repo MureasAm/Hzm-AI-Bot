@@ -55,6 +55,24 @@ async def test_understand_turn_parses_and_updates_session_state():
     assert "用户问做题龙是什么" in sm.get_session("u1")["events"]
 
 
+async def test_prompt_states_qq_scene_and_includes_group_context():
+    group_client = _Client(json.dumps(_payload(), ensure_ascii=False))
+    await pre.understand_turn("g1", "你好", "", group_client, debug=True,
+                              is_group=True, group_addressed=False,
+                              group_note="在场成员：甲、乙。群内近况：聊新游戏")
+    prompt = group_client.calls[0]["messages"][0]["content"]
+    assert "QQ 群聊场景（多人在场）" in prompt
+    assert "没有人点名" in prompt
+    assert "不要把话题理解成关于她" in prompt
+    assert "在场成员：甲、乙。群内近况：聊新游戏" in prompt
+    assert "QQ 私聊一对一还是 QQ 群聊多人在场" in prompt
+    private_client = _Client(json.dumps(_payload(), ensure_ascii=False))
+    await pre.understand_turn("u1", "你好", "", private_client, debug=True)
+    private_prompt = private_client.calls[0]["messages"][0]["content"]
+    assert "QQ 私聊场景（一对一）" in private_prompt
+    assert "（私聊，无群聊现场）" in private_prompt
+
+
 async def test_entity_lookup_uses_wiki_first_and_integrates_second_round(monkeypatch):
     first = json.dumps(_payload(lookup=[{"query": "做题龙", "kind": "entity"}]), ensure_ascii=False)
     final = json.dumps(_payload(
@@ -113,7 +131,7 @@ async def test_bad_response_degrades_to_empty_meta_without_raising():
 
 def test_render_card_mentions_fields_without_reply_advice():
     meta = _payload(
-        pragmatic_note="不是字面陈述", implied_stance="顺着玩笑接", pragmatic_confidence=0.8,
+        pragmatic_note="不是字面陈述", implied_stance="试探、撒娇", pragmatic_confidence=0.8,
         speech_act="tease",
         lookup_results=[], lookup=[],
         evidence=[{"text": "做题龙是网络梗", "source": "萌娘百科"}], unknowns=["出处未定"],
@@ -126,8 +144,12 @@ def test_render_card_mentions_fields_without_reply_advice():
     card = pre.render_card(meta)
     assert "实际需求：解释做题龙" in card
     assert "言外之意（推测）：不是字面陈述" in card
+    assert "对方态度（推测）：试探、撒娇" in card
+    assert "反应参考" not in card and "语气倾向" not in card
     assert "检索核实：做题龙是网络梗（萌娘百科）" in card
     assert "仍未知：出处未定" in card
+    assert "不写灰泽满该怎么反应" in pre.PROMPT
+    assert "不要写灰泽满该怎么回" in pre.PROMPT
 
 
 def test_from_probe_reads_understanding_extras():

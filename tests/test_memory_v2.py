@@ -1017,12 +1017,15 @@ async def test_private_self_reference_replaces_default_at_generation(store, cloc
     await _local_turn(store, clock, "以后你就自称小满吧")
     await core.handle_chat("u1", "今天听了首歌")
     messages = generated.await_args.args[0]
-    assert messages[-2]["content"] == memory_v2.inj.T("selfref", "private", name="小满")
+    assert messages[-2]["content"] == (
+        memory_v2.inj.T("selfref", "private", name="小满") + "\n"
+        + memory_v2.inj.T("selfref", "length_reminder"))
     assert all(m["content"] != memory_v2.inj.T("selfref") for m in messages)
     if v3:
         assert any("私聊中的自称：小满" in m["content"] for m in messages[:-2])
     group = core.build_message_list("在吗", [], [], is_group=True, self_reference="小满")
-    assert group[-2]["content"] == memory_v2.inj.T("selfref")
+    assert group[-2]["content"] == (
+        memory_v2.inj.T("selfref") + "\n" + memory_v2.inj.T("selfref", "length_reminder"))
 
 
 @pytest.mark.parametrize("text", [

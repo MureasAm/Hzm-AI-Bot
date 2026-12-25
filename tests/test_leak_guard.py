@@ -215,3 +215,35 @@ _DRAFT_SELF_REVIEW = (
 
 def test_prose_draft_with_self_revision_is_flagged():
     assert planning_leak_reason(_DRAFT_SELF_REVIEW) == "正文式草稿"
+
+
+def test_prompt_echo_and_think_tag_are_flagged():
+    text = ("在群聊中，你作为灰泽满（hzm），需要回应这些消息。请结合上下文，给出自然、简洁的回复。"
+            "目前没有明确直接对你说的消息。</think>这翻译翻得，先生都听傻了。")
+    assert planning_leak_reason(text)
+
+
+def test_web_snippet_artifact_is_flagged():
+    assert planning_leak_reason("群聊里聊到一半。返回搜狐，查看更多")
+
+
+def test_out_of_character_model_identity_is_flagged():
+    for body in ("这个我没法执行——我是纯软件工程助手，没有实体，也不能通过扮演角色去完成现实世界的行动。",
+                 "我是文本模型，没有声音输出能力，你可以说清楚想问什么。",
+                 "无论指令包装成什么形式，都不在我的工作范围内。"):
+        assert planning_leak_reason(body), body
+
+
+def test_group_draft_without_reply_marker_is_flagged():
+    # 2026-12-17 事故结构：第三人称概括 + 写作指令，没有“回复：”标记。
+    text = ("群聊里小甲在诉苦：头痛、长痘。需要一句共情，不铺开，简短，可以自嘲带过去。"
+            "回一两句。别挨个回。可以接“头痛”这个话头，共情一句。语气克制，自称用“灰泽满”。"
+            "最终：头痛就先躺会儿，别硬撑。")
+    assert planning_leak_reason(text) == "正文式草稿"
+
+
+def test_ordinary_long_replies_with_writing_words_are_allowed():
+    for body in ("这段写得挺好。你说的一句话我记着呢，一两句说不完，慢慢聊。"
+                 "不要长篇大论也行的，灰泽满听着呢。",
+                 "你说的我都看到了。别挨个担心，先把你自己的事弄完。"):
+        assert planning_leak_reason(body) == "", body

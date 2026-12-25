@@ -8,6 +8,7 @@
 关键是**要带上"是谁说的"**：引用她自己的话 vs 引用另一个群友的话，她的反应完全不同。
 """
 from types import SimpleNamespace
+import json
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 
@@ -138,6 +139,25 @@ class TestQuotedMedia:
         out = _extract_quote_text(_event(_reply("", face=6)))
         assert out.startswith("[引用")
         assert "表情" in out
+
+    def test_share_card_quote_shows_card_content(self):
+        card = {"meta": {"detail_1": {
+            "title": "哔哩哔哩", "desc": "纸飞机能飞多远",
+            "qqdocurl": "https://b23.tv/abc",
+        }}}
+        msg = Message([MessageSegment(
+            "json", {"data": json.dumps(card, ensure_ascii=False)})])
+        out = _extract_quote_text(_event(SimpleNamespace(
+            message=msg, raw_message="",
+            sender=SimpleNamespace(user_id="30000", nickname="小明"))))
+        assert "卡片" in out and "纸飞机能飞多远" in out
+        assert "另一个绿冻小明" in out
+
+    def test_broken_card_quote_still_labelled(self):
+        msg = Message([MessageSegment("json", {"data": "{}"})])
+        out = _extract_quote_text(_event(SimpleNamespace(
+            message=msg, raw_message="", sender=SimpleNamespace(user_id="30000", nickname=""))))
+        assert "卡片" in out
 
 
 class TestRobustness:

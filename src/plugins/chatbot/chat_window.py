@@ -48,6 +48,7 @@ from . import group_memory
 from . import reply_evidence
 from . import self_speech
 from . import session_memory
+from . import video_info
 
 
 class _UserWindow:
@@ -573,11 +574,15 @@ async def _flush(win: _UserWindow) -> None:
         session_memory.note_modality_feedback(win.target_id, combined)
     except Exception as e:
         print(f"⚠️ 动作偏好记录失败（忽略）: {e}")
+    # B站视频分享：读秒窗口里已由 __init__ 预取，这里命中缓存；没预取到就现查。
+    # 作为独立系统资料注入，不并进用户原话/短期记忆。
+    video_context = await video_info.enrich_text(combined)
     reply = await handle_chat(win.target_id, combined, vision_desc=vision_desc,
                               image_inputs=image_inputs if u_image_mode else None,
                               batch_summary=batch_summary, is_group=not win.is_private,
                               user_transcript=user_transcript,
                               timed_user_transcript=timed_user_transcript,
+                              video_context=video_context,
                               group_addressed=(True if win.is_private else batch_addressed),
                               group_address_note=group_address_note,
                               group_thread_note=group_thread_note,

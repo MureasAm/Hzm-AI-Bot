@@ -40,6 +40,13 @@ class TestExtractChatContent:
     def test_normal_content_returned_stripped(self):
         assert extract_chat_content(_Resp([_Choice("  在。  ")])) == "在。"
 
+    def test_upstream_policy_error_text_is_rejected(self):
+        text = ("The prompt could not be submitted. The prompt contains sensitive words "
+                "that violate Google's [Generative AI Prohibited Use policy]"
+                "(https://policies.google.com/terms/generative-ai/use-policy).")
+        with pytest.raises(RuntimeError, match="上游报错"):
+            extract_chat_content(_Resp([_Choice(text)]))
+
     @pytest.mark.parametrize(("content", "expected"), [
         ("  <thinking> </thinking>，晚安呀，早点睡。", "晚安呀，早点睡。"),
         ("<THINK>实际推理</THINK>\n正文", "正文"),
@@ -803,6 +810,102 @@ def _model_fake(routes, calls):
             raise outcome
         return outcome if isinstance(outcome, _Resp) else _ok(outcome)
     return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+
+def test_aux_fallback_pool_shares_second_tier_before_deepseek(monkeypatch):
+    settings = _pool_settings(
+        aux_model_pool="a,b", aux_fallback_pool_size=2,
+        aux_fallback1_api_key="k1", aux_fallback1_api_base="https://m1.example/v1",
+        aux_fallback1_model="gemini-2.5-flash",
+        aux_fallback2_api_key="k2", aux_fallback2_api_base="https://m2.example/v1",
+        aux_fallback2_model="gemini-3.1-flash-lite",
+        aux_fallback3_api_key="k3", aux_fallback3_api_base="https://m3.example/v1",
+        aux_fallback3_model="deepseek-flash")
+    calls = []
+    fake = _model_fake({
+        "a": RuntimeError("a挂了"), "b": RuntimeError("b挂了"),
+        "gemini-2.5-flash": RuntimeError("2.5挂了"),
+        "gemini-3.1-flash-lite": "3.1回答",
+        "deepseek-flash": "deepseek回答",
+    }, calls)
+    monkeypatch.setattr(config, "_aux_clients_cache", None)
+    monkeypatch.setattr(config, "get_driver", lambda: SimpleNamespace(config=settings))
+    monkeypatch.setattr(config, "aux_enabled", lambda: True)
+    monkeypatch.setattr(config, "_mk_client", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: None)
+
+    client, _ = config.aux_clients_or(lambda: pytest.fail("不该回主链"))
+    chain = client.chat.completions
+    assert chain._pool_size == 2 and chain._fallback_pool_size == 2
+    assert chain._fallback_pool_end == 4
+    assert [layer[1] for layer in chain._layers] == [
+        "a", "b", "gemini-2.5-flash", "gemini-3.1-flash-lite", "deepseek-flash"]
+    resp = asyncio.run(chain.create(model="a"))
+    assert extract_chat_content(resp) == "3.1回答"
+    assert calls == ["a", "b", "gemini-2.5-flash", "gemini-3.1-flash-lite"]
+
+    # 第二层池内健康度/冷却优先，且仍排在顺序兜底的 deepseek 前面
+    chain._consecutive[2] = 2
+    assert chain._pick_pool()[2:] == [(3, False), (2, False), (4, False)]
+    chain._down_until[2] = float("inf")
+    assert chain._pick_pool()[2:] == [(3, False), (4, False)]
+
+
+async def test_fallback_pool_gets_shared_fallback_budget(monkeypatch):
+    seen_limits = []
+
+    async def create(**kwargs):
+        raise RuntimeError("down")
+
+    async def wait_for(request, timeout):
+        seen_limits.append(timeout)
+        return await request
+
+    monkeypatch.setattr(config.asyncio, "wait_for", wait_for)
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: None)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    chain = _ChainCompletions(
+        [(client, m, m) for m in ("p1", "p2", "f1", "f2", "ds")],
+        randomized=True, pool_size=2, fallback_pool_size=2,
+        pool_budget=1, fallback_budget=90)
+    with pytest.raises(Exception):
+        await chain.create(model="x")
+    # 池内两层各 1s；备用池 + deepseek 三层共享 90s 独立预算（首次分到约 30s）
+    assert seen_limits[:2] == [1.0, 1.0]
+    assert len(seen_limits) == 5
+    assert seen_limits[2] == pytest.approx(30.0, abs=0.1)
+    assert all(1.0 < x <= 90.0 for x in seen_limits[2:])
+
+
+def test_understanding_chain_borrows_aux_fallback_pool(monkeypatch):
+    cfg = SimpleNamespace(
+        understanding_api_key="k0", understanding_api_base="https://s3.invalid/v1",
+        understanding_model="z-ai/glm-5.3-flash",
+        reply_api_key="k1", reply_api_base="https://s3.invalid/v1",
+        reply_model="deepseek-v4.1-flash",
+        aux_fallback_pool_size=2,
+        aux_fallback1_api_key="a1", aux_fallback1_api_base="https://mzl.invalid/v1",
+        aux_fallback1_model="gemini-2.5-flash",
+        aux_fallback2_api_key="a2", aux_fallback2_api_base="https://wish.invalid/v1",
+        aux_fallback2_model="gemini-3.1-flash-lite",
+        aux_fallback3_api_key="a3", aux_fallback3_api_base="https://ds.invalid/v1",
+        aux_fallback3_model="deepseek-flash",
+    )
+    monkeypatch.setattr(config, "_understanding_clients_cache", None)
+    monkeypatch.setattr(config, "get_driver", lambda: SimpleNamespace(config=cfg))
+    monkeypatch.setattr(config, "_mk_client", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(config.random, "shuffle", lambda xs: xs.reverse())
+
+    chain = config._get_understanding_clients().chat.completions
+    assert [l[1] for l in chain._layers] == [
+        "z-ai/glm-5.3-flash", "deepseek-v4.1-flash",
+        "gemini-2.5-flash", "gemini-3.1-flash-lite", "deepseek-flash"]
+    assert (chain._fallback_pool_start, chain._fallback_pool_size,
+            chain._fallback_pool_end) == (2, 2, 4)
+    # 专用链顺序不变，第二层池内部随机，池后顺序兜底
+    assert [i for i, _ in chain._pick()] == [0, 1, 3, 2, 4]
+    chain._consecutive[3] = 2
+    assert [i for i, _ in chain._pick()] == [0, 1, 2, 3, 4]
 
 
 def test_aux_pool_tries_all_pool_models_before_fallback(monkeypatch):

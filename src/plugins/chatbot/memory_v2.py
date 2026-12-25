@@ -226,7 +226,7 @@ _GENERIC_FACT_KEYS = {
     "health", "family", "work", "relationship", "interest", "habit", "past_event",
 }
 
-# 相处方式的「键 → 行为句」表**在 persona/injection/03_profile/block.json 里**
+# 相处方式的「键 → 行为句」表**在 persona/injection/03_1_profile/block.json 里**
 # （2026-10-16 从这儿搬走的：它是注入文案，不该住在代码里）。取用见 injection.behavior_sentence。
 
 

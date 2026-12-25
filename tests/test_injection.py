@@ -15,11 +15,10 @@ import pytest
 from src.plugins.chatbot import injection as inj
 
 EXPECTED_IDS = [
-    "scene",
-    "identity", "schedule", "profile", "preferences", "core_stories", "group",
-    "terms", "session", "prev_session", "behaviors", "corpus", "commitment",
-    "history", "same_request", "batch", "query_hint", "now", "mood", "daily",
-    "selfref", "state", "events", "actions",
+    "identity", "scene", "schedule", "state", "profile", "preferences", "core_stories",
+    "group", "query_hint", "terms", "behaviors", "corpus", "events", "history",
+    "now", "commitment", "actions", "selfref",
+    "session", "prev_session", "same_request", "mood", "daily", "batch",
 ]
 
 
@@ -35,14 +34,19 @@ def test_order_is_0_to_23_and_unique():
     assert sorted(orders) == list(range(0, 24)), "序号必须 0..23 且不重复"
 
 
-def test_folder_prefix_matches_order():
-    """文件夹名的序号 = block.json 的 order —— 否则「按名字排」和「按 order 排」会打架。"""
-    for bid, b in inj.load_blocks().items():
-        prefix = int(b["dir"].split("_")[0])
-        assert prefix == b["order"], f"{bid}: 文件夹 {b['dir']} 与 order={b['order']} 对不上"
+def test_main_template_folders_follow_display_order_and_fragments_are_owned():
+    main = [bid for bid in inj.order() if "/" not in inj.block(bid)["dir"]]
+    assert main == EXPECTED_IDS[:18]
+    paths = [inj.block(bid)["dir"] for bid in main]
+    assert paths == sorted(paths)
+    for bid in EXPECTED_IDS[18:]:
+        expected = "06_understanding" if bid == "batch" else "03_0_state"
+        assert inj.block(bid)["dir"] == f"{expected}/{bid}"
+    actual = list(inj.INJECTION_DIR.glob("*/block.json")) + list(inj.INJECTION_DIR.glob("*/*/block.json"))
+    assert len(actual) == len(EXPECTED_IDS)
 
 
-def test_order_function_follows_folder_order():
+def test_order_function_follows_display_order():
     assert inj.order() == EXPECTED_IDS
 
 
@@ -116,7 +120,7 @@ def test_each_text_block_starts_with_its_header():
                        # 关联背景的关系句是拼进"段头"里的碎片
                        "associations_written_by", "associations_representative",
                        "associations_located_in"):
-                # private/group 是 00_scene 的两段场景文案（用户逐字给定，不带段头）
+                # private/group 是 01_scene 的场景文案（用户逐字给定，不带段头）
                 continue       # 拼接用的碎片，不带头
             assert tpl.startswith("【"), f"{bid}.{key} 没有以段头开头：{tpl[:20]}"
 
@@ -248,3 +252,27 @@ def test_name_budget_renders():
     t = inj.T("profile", "name_budget", name="温温", n=3)
     assert "温温" in t and "3 次" in t
     assert "尽量别再叫" in t
+
+def test_v14_understanding_and_dynamic_state_keep_runtime_order(monkeypatch):
+    """目录整理只改模板位置，不能改变真正 messages 的语义顺序。"""
+    from src.plugins.chatbot import core
+    monkeypatch.setattr(core, "load_schedule", lambda: {"weekly": [{"day": "周一", "time": "待定"}]})
+    monkeypatch.setattr(core, "sticker_group_names", lambda: set())
+    trace = {}
+    messages = core.build_message_list(
+        "测试原话", [], [],
+        state_stable="测试稳定卡", understanding_card="测试 U 理解",
+        event_context="测试事件", history_turns=[
+            {"role": "user", "content": "测试历史"},
+            {"role": "assistant", "content": "测试回复"},
+        ],
+        state_dynamic="测试动态状态", reminders_context="测试提醒",
+        show_actions=True, prefetch_context="测试预取", recall_context="测试回查",
+        video_context="测试视频", trace=trace,
+    )
+    expected = ["schedule", "state_stable", "understanding", "events", "history",
+                "state_dynamic", "reminders", "actions", "prefetch", "reply_evidence",
+                "video_info", "selfref"]
+    assert [k for k in trace["blocks"] if k in expected] == expected
+    assert messages[-1] == {"role": "user", "content": "测试原话"}
+    assert any(m["role"] == "assistant" and m["content"] == "测试回复" for m in messages)

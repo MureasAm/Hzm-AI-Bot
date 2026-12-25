@@ -42,6 +42,8 @@ PROMPT = """你是灰泽满（小满 / Hazel）聊天机器人的「理解前置
 
 【场景】{scene_note}
 
+【群聊现场】{group_note}
+
 【本轮图片】{image_note}
 
 【现在】{now}
@@ -78,10 +80,10 @@ PROMPT = """你是灰泽满（小满 / Hazel）聊天机器人的「理解前置
 - topic：一句话短语写清本轮在聊什么；topic_changed：本轮是否转入新话题（新主题优先）；new_event：本轮明确说出或做出且值得记住的一件新事，用一句短话，寒暄或重复旧事为 null；mood：用户此刻明显带情绪时写一句话，看不出来或没有明显情绪为 null（别把话题当情绪，别把灰泽满自己的语气算进去）。
 - entities：本轮提到/问到的专名（作品、作者、地点、动物、虚拟主播、角色、网络梗等），最多 3 个，写规范名；没有为 []。
 - speech_act 只能填 literal_question / factual_statement / request / complaint / tease / anticipation / roleplay / other 之一。
-- target（一个最可能的对象，拿不准为空）、scene（一句话场景：谁在场、在做什么、可能出什么岔子）、proposition（字面命题）、pragmatic_note（真实意思；玩笑/反讽/预演时写明不是字面陈述）、implied_stance（她这边的态度或语气倾向，如嘴硬、自嘲、装傻；写倾向，不写具体台词或行动指令）、pragmatic_confidence（0~1）；普通陈述的 pragmatic_note/implied_stance 为空，不确定就降低 confidence 不要硬编。
+- target（一个最可能的对象，拿不准为空）、scene（先写清场景是 QQ 私聊一对一还是 QQ 群聊多人在场；私聊写明只有当前用户和灰泽满两人，群聊结合【群聊现场】写清在场有哪些人、这批是谁在对谁说话或接谁的话，再补在做什么、可能出什么岔子；不要写灰泽满该怎么回应）、proposition（字面命题）、pragmatic_note（真实意思；玩笑/反讽/预演时写明不是字面陈述）、implied_stance（对方这句话带的态度或情绪倾向（推测），如试探、撒娇、玩笑、认真、在炫耀；只写对方那一侧，不写灰泽满该怎么反应、该用什么语气或具体台词）、pragmatic_confidence（0~1）；普通陈述的 pragmatic_note/implied_stance 为空，不确定就降低 confidence 不要硬编。
 - expanded_query：本轮消息很短（≤4 字）或是指代性的（单看不知道指什么，如「那个呢」「然后呢」）时，结合语境补成既能检索又能帮理解的一句完整的话，保留用户原词、保留言语行为；其他情况为 null。
-- task：一句话说明本轮实际要问、聊或处理什么；scope 只能填 conversation 或 general_task（默认 conversation；只有明确是通用知识建议、操作求助或文本处理，且完成它不需要角色本人或当前用户的个人背景时才填 general_task）；asks_personal_choice：本轮是否在问她本人的喜好、一贯选择，或请她用自己的判断替用户挑选/推荐。
-- understanding：{{"focus": "character|user|third_party|shared|general|unclear", "focus_text": "简述实际焦点和人物（≤160字）", "request": "本轮真正要回应什么（≤320字，写你自己的理解结论；不要写「回复模块需要判断……」这类把判断推给回复模型的话，也不要写具体台词）", "exclusions": ["仅被排除的用途"], "premises": ["待核实前提，不能当事实"], "third_parties": [{{"name": "原话称呼", "evidence": "原话或最近对话里的连续原文"}}]}}；third_parties 只列角色与当前用户之外实际提到的人，没有就 []。
+- task：一句话说明本轮实际要问、聊或处理什么（只写事情本身，不写该怎么回应）；scope 只能填 conversation 或 general_task（默认 conversation；只有明确是通用知识建议、操作求助或文本处理，且完成它不需要角色本人或当前用户的个人背景时才填 general_task）；asks_personal_choice：本轮是否在问她本人的喜好、一贯选择，或请她用自己的判断替用户挑选/推荐。
+- understanding：{{"focus": "character|user|third_party|shared|general|unclear", "focus_text": "简述实际焦点和人物（≤160字）", "request": "对方这一轮想表达或想要什么（≤320字，写你自己的理解结论；只描述对方那一侧的意图和需求，不要写灰泽满该怎么回、该用什么语气、该接什么梗，也不要写具体台词或「回复模块需要判断……」这类把判断推给回复模型的话）", "exclusions": ["仅被排除的用途"], "premises": ["待核实前提，不能当事实"], "third_parties": [{{"name": "原话称呼", "evidence": "原话或最近对话里的连续原文"}}]}}；third_parties 只列角色与当前用户之外实际提到的人，没有就 []。
 - images：按【本轮图片】的顺序（1、2…）逐张写：[{{"index": 1, "content": "图里是什么（画面、人物外观/动作、图内文字；看不清就写看不清）", "meaning": "这张图在本轮聊天里的作用/意思（如表达情绪的表情包、配图、拿出来问/分享/考你的对象等；照实际情况写）"}}]；没有图片就 []。每张图都对应一条，不要漏。
 - lookup：[{{"query":"原话或图片里出现的短词", "kind":"entity|fact"}}]，不需要查就 []。
 - evidence：只写【查询结果】能支持的事实，形如 [{{"text":"事实", "source":"萌娘百科|联网"}}]；没有查就 []。
@@ -287,7 +289,7 @@ def render_card(meta: dict) -> str:
     if note and confidence >= 0.6 and meta.get("speech_act") in {
             "tease", "anticipation", "roleplay", "other"}:
         stance = str(meta.get("implied_stance") or "").strip()
-        lines.append("言外之意（推测）：" + note + (f"；语气倾向（推测）：{stance}" if stance else ""))
+        lines.append("言外之意（推测）：" + note + (f"；对方态度（推测）：{stance}" if stance else ""))
     evidence = meta.get("evidence") or []
     if evidence:
         lines.append("检索核实：" + "；".join(
@@ -301,11 +303,13 @@ def render_card(meta: dict) -> str:
 async def understand_turn(user_id: str, user_msg: str, history_text: str, client,
                           debug: bool = False, now: datetime | None = None,
                           is_group: bool = False, group_addressed: bool = True, *,
-                          images: list[str] | None = None, display_text: str | None = None):
+                          images: list[str] | None = None, display_text: str | None = None,
+                          group_note: str = ""):
     """理解前置一次（需要时两轮：先判断/提查询，再整合查询结果）。
 
     images 是图片 data URI 列表（与本轮消息里的 [图1]、[图2]… 对应）；有图片时
     在第一轮把文字提示和图片一起发给视觉可用的辅助模型。
+    group_note 是群聊现场（在场成员 + 群内近况），私聊为空。
     """
     msg = (user_msg or "").strip()
     images = [str(x) for x in (images or []) if str(x).strip()]
@@ -319,6 +323,7 @@ async def understand_turn(user_id: str, user_msg: str, history_text: str, client
     events = "；".join(str(e).strip() for e in (prev.get("events") or []) if str(e).strip()) or "（无）"
     prompt = PROMPT.format(
         scene_note=_scene_note(is_group, group_addressed),
+        group_note=group_note or ("（无）" if is_group else "（私聊，无群聊现场）"),
         image_note=image_note,
         now=_now_label(now),
         prev_topic=prev_topic or "（新会话）",

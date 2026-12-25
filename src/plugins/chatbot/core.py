@@ -16,7 +16,7 @@ from datetime import datetime
 from .bg import spawn
 from . import aux_runtime
 from .constants import (
-    SYSTEM_PROMPT_FILE, THINKING_DISABLED,
+    SYSTEM_PROMPT_FILE, VOICE_STYLE_PROMPT_FILE, THINKING_DISABLED,
     CHAT_TEMPERATURE, CHAT_FREQUENCY_PENALTY, CHAT_MAX_TOKENS,
 )
 from .persona import (
@@ -120,6 +120,11 @@ if SYSTEM_PROMPT_FILE.exists():
         SYSTEM_PROMPT = f.read()
 else:
     raise FileNotFoundError(f"❌ 未找到 {SYSTEM_PROMPT_FILE}")
+if VOICE_STYLE_PROMPT_FILE.exists():
+    with open(VOICE_STYLE_PROMPT_FILE, "r", encoding="utf-8") as f:
+        VOICE_STYLE_PROMPT = f.read()
+else:
+    raise FileNotFoundError(f"❌ 未找到 {VOICE_STYLE_PROMPT_FILE}")
 
 # ==================== 🛠️ API 客户端（惰性初始化） ====================
 # 挪到了 config.py（基础设施层）。core 从这里 import，routing 也从 config 取，避免循环依赖。
@@ -508,6 +513,7 @@ def build_message_list(user_msg: str, fused_items: list,
                        history_turns: list | None = None,
                        show_actions: bool = False, selected_terms: set | None = None,
                        song_context: str = "", authored_text: str | None = None,
+                       video_context: str = "",
                        material_uses: list[MaterialUse] | None = None,
                        association_use_ids: list[str] | None = None,
                        turn_understanding: TurnUnderstanding | None = None,
@@ -538,7 +544,7 @@ def build_message_list(user_msg: str, fused_items: list,
     `retrieval.resolve_associations`；association_entities 是轨迹里的实体清单。
 
     is_group：**私聊/群聊的唯一真值**（来自 NapCat 的 message_type，别拿 to_me 或
-    group_context 是否为空反推）。决定第 00 块注入哪段场景文案。
+    group_context 是否为空反推）。决定是否把群聊场景拼进骨架。
 
     group_address_note：群聊本批谁点名了她（系统元信息）。**不写进用户消息**——
     写进去模型会偶发把标记原样吐出来（2026-10-21 实测 2/216）。
@@ -557,15 +563,17 @@ def build_message_list(user_msg: str, fused_items: list,
     `user_history` 的 system 块，在本轮感知前插入 header + native turns +
     【别自相矛盾】；群聊不传，仍走原来的转述 system 块。
     """
-    # 场景（第 00 块）：**只有群聊注入**。
-    # 私聊场景已移回骨架（2026-10-21 用户定：骨架保持原句
-    # 「正在 QQ 上与绿冻聊天 / 你是在直接与对方聊天」）。群聊才需要额外提醒
+    # 场景（骨架后缀）：**只有群聊注入**。
+    # 私聊场景句已迁到语感提示词（「场景：在 QQ 上和熟人聊天」）。群聊才需要额外提醒
     # “有多个绿冻、只有点名才是跟她说”——这句不能写进骨架，否则私聊也会带上。
     if is_group:
         messages = [{"role": "system",
                      "content": SYSTEM_PROMPT + "\n\n" + inj.T("scene", "group")}]
     else:
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    # 语感补充：固定紧跟骨架（在周表之前），每轮注入。
+    if VOICE_STYLE_PROMPT.strip():
+        messages.append({"role": "system", "content": VOICE_STYLE_PROMPT.strip()})
     hit_blocks: list[str] = []   # 12–19 本轮回实际注入了哪些块（真实聊天才落盘）
 
     # 轨迹：按**实际注入顺序**记块名；items 只收真正渲染进提示词的条目
@@ -655,44 +663,52 @@ def build_message_list(user_msg: str, fused_items: list,
             _mark("core_stories")
             _items("core_stories", [s.get("id") or s.get("category") for s in core_stories])
 
+    # 群聊专属上下文（现场/对话线/点名/批次）先收起来，等到群聊历史/当前状态前
+    # 整段注入——让“这是群聊、谁在对谁说话、本批新消息”紧挨真实对话，
+    # 不在人格资料前面散成旁观视角。私聊仍在这里注 U 卡。
+    late_group_blocks: list[tuple[str, str]] = []
     # 群聊现场（轻量群记忆注入）：在场成员 + 群内近况。群 = 好几个不同的绿冻在场，
     # 回给刚才直接点名搭话的那位，别把不同的人当成同一个"你"。
     # ⚠️「好几个绿冻，别当成同一个人」和「只认点名/@」两条**挂在这一块上**（2026-10-16 从骨架搬来）：
     #    它们只在群聊成立，而私聊时这块压根不注入——留在骨架里就是一条永远在场的群聊规则。
     if group_context:
-        messages.append({"role": "system", "content": inj.T("group", context=group_context)})
-        _mark("group")
+        late_group_blocks.append(("group", inj.T("group", context=group_context)))
 
     # 群聊对话线：这批谁在对谁说、停在哪句话头上（群聊归纳，2026-10-23）。
     # 放在群块后面、点名情况前面——先知道场子，再知道谁在跟她说话。
     if group_thread_note:
-        messages.append({"role": "system",
-                         "content": inj.T("group", "thread_note", note=group_thread_note)})
-        _mark("group_thread")
+        late_group_blocks.append((
+            "group_thread", inj.T("group", "thread_note", note=group_thread_note)))
 
     # 本批谁点名了她：系统元信息（用户消息里只留干净的「昵称：文本」）。
     # ⚠️ 只有**有人点名**时才有值并被注入；没人点名时一个字都不注——
     #    「本批无人点名」本身会被模型复述成「没点我，才不管」（2026-10-23）。
     if group_address_note:
-        messages.append({"role": "system",
-                         "content": inj.T("group", "address_note", note=group_address_note)})
-        _mark("group_addr")
+        late_group_blocks.append((
+            "group_addr", inj.T("group", "address_note", note=group_address_note)))
 
     # 本批新消息的回复方式：编号 + “整段回” + <reply:n>。
     # 只在群聊且确实是一批多条时注；单条消息不需要额外指令。
     if group_batch_note:
-        messages.append({"role": "system",
-                         "content": inj.T("group", "batch_note", count=group_batch_note)})
-        _mark("group_batch")
+        late_group_blocks.append((
+            "group_batch", inj.T("group", "batch_note", count=group_batch_note)))
 
     understanding_note = render_understanding(turn_understanding)
-    if understanding_note:
-        messages.append({"role": "system", "content": understanding_note})
-        _mark("turn_understanding")
-    if understanding_card:
-        messages.append({"role": "system",
-                         "content": inj.T("query_hint", "understanding", card=understanding_card)})
-        _mark("understanding")
+    if is_group:
+        if understanding_note:
+            late_group_blocks.append(("turn_understanding", understanding_note))
+        if understanding_card:
+            late_group_blocks.append((
+                "understanding",
+                inj.T("query_hint", "understanding", card=understanding_card)))
+    else:
+        if understanding_note:
+            messages.append({"role": "system", "content": understanding_note})
+            _mark("turn_understanding")
+        if understanding_card:
+            messages.append({"role": "system",
+                             "content": inj.T("query_hint", "understanding", card=understanding_card)})
+            _mark("understanding")
 
     # 名词库（terms/lorebook）：核心词 always 注入 + 命中用户消息的词注入——让模型懂"绿冻/枪神8/slg"这类词并带对的态度
     _term_hits: list = []
@@ -877,6 +893,12 @@ def build_message_list(user_msg: str, fused_items: list,
         hit_blocks.append("query_hint")
         _mark("query_hint")
 
+    # 群聊专属块紧邻群聊历史/当前状态注入：先知道“这是群聊、这批在接谁”，
+    # 紧接着就是群聊历史与当前批次（V3 群聊历史在 state_dynamic 里）。
+    for _name, _content in late_group_blocks:
+        messages.append({"role": "system", "content": _content})
+        _mark(_name)
+
     # 原生历史先于本轮感知，避免旧回复里的报时离当前提问更近。
     # 时间只标在用户消息上，assistant 正文沿用她的原话。
     if history_turns:
@@ -913,7 +935,7 @@ def build_message_list(user_msg: str, fused_items: list,
                 trace.setdefault("values", {})["now"] = now_context.split("\n", 1)[0][:80]
 
     # Memory V2【最后】当下情绪：紧挨用户消息（跟【当前时间】一样放尾部），只影响这一轮语气。
-    # （文案在 persona/injection/19_mood/block.json；session_memory.mood_note 渲染。）
+    # （文案在 persona/injection/03_0_state/mood/block.json；session_memory.mood_note 渲染。）
     if emotion_context:
         messages.append({"role": "system", "content": emotion_context})
         hit_blocks.append("mood")
@@ -974,6 +996,11 @@ def build_message_list(user_msg: str, fused_items: list,
         hit_blocks.append("reply_evidence")
         _mark("reply_evidence")
 
+    if video_context:
+        messages.append({"role": "system", "content": video_context})
+        hit_blocks.append("video_info")
+        _mark("video_info")
+
     if not is_group:
         authored = (user_transcript or user_msg) if authored_text is None else authored_text
         direction = addressing.perspective_note(authored)
@@ -993,6 +1020,7 @@ def build_message_list(user_msg: str, fused_items: list,
             trace.setdefault("values", {})["self_reference"] = self_reference
     else:
         selfref = inj.T("selfref")
+    selfref = selfref + "\n" + inj.T("selfref", "length_reminder")
     messages.append({"role": "system", "content": selfref})
     hit_blocks.append("selfref")
     _mark("selfref")
@@ -1069,9 +1097,10 @@ def build_native_history_turns(user_id: str, *, limit: int = 10) -> list[dict]:
 
 
 _PLANNING_REWRITE_PROMPT = (
-    "上一次回复混入了分析、计划或旁白，已经被丢弃。"
+    "上一次回复混入了分析、计划、旁白，或者跳出角色自称模型/助手、拒绝扮演，已经被丢弃。"
     "现在只输出灰泽满要直接发给对方的那句话：不要复述任何规则、不要列举备选回复、"
-    "不要写「参考腔调」、不要评价自己的回复，也不要写动作或神态。"
+    "不要写「参考腔调」、不要评价自己的回复，也不要写动作或神态；"
+    "不要提自己是 AI、模型或助手，不要说无法扮演。"
 )
 
 
@@ -1595,7 +1624,8 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
                       group_addressed: bool = True, group_address_note: str = "",
                       group_thread_note: str = "", group_batch_note: str = "",
                       reply_to: str = "", *, timed_user_transcript: str = "",
-                      defer_memory: bool = False, quoted_message_ids: tuple[str, ...] = (),
+                      video_context: str = "", defer_memory: bool = False,
+                      quoted_message_ids: tuple[str, ...] = (),
                       song_text: str | None = None, authored_text: str | None = None,
                       can_suggest_sticker: Callable[[str], bool] | None = None,
                       image_inputs: list[str] | None = None) -> str:
@@ -1673,6 +1703,24 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     # 上一场会话（已过期）→「上次聊过」提示。**必须在 probe_session 之前取**——
     # probe 会把 last_active 改写成"现在"，之后再问就永远判成"没过期"。
     _prev_session_note = previous_session_note(user_id, include_when=not v3)
+    # 群聊现场事实：在场成员 + 群内近况（轻量群记忆，只在本群注入）。
+    # U 也需要它来判断谁在对谁说话，所以在 U 之前取。
+    group_context = ""
+    if is_group:
+        gm = group_memory.get_group(user_id)   # user_id 此时 = 群号
+        members = [n for n in (gm.get("members") or {}).values() if n]
+        names = "、".join(members[-12:]) or "（还没太熟的几个绿冻）"
+        # 带相对时间注入：群近况事件存了 t，以前注入时丢掉 → 上周的事被当"现在"。
+        # 和长期记忆 last_seen 是同一个坑（存了时间戳、注入时丢）。
+        g_events = []
+        for e in (gm.get("events") or [])[:3]:
+            txt = (e.get("text") or "").strip()
+            if not txt:
+                continue
+            gap = humanize_gap(time.time() - float(e.get("t") or 0)) if e.get("t") else ""
+            g_events.append(f"{txt}（{gap}前）" if gap else txt)
+        evtxt = "；".join(g_events) or "（刚进群，还没太熟）"
+        group_context = f"在场成员：{names}。群内近况：{evtxt}"
     retrieval_query = query_text
     probe_meta: dict = {}
     u_enabled = preunderstanding.enabled()
@@ -1692,10 +1740,12 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
                 except Exception:
                     u_client = aux_client
             display_text = user_transcript if (user_transcript or "").strip() else None
+            if video_context:
+                display_text = f"{display_text or query_text}\n\n{video_context}"
             retrieval_query, probe_meta = await aux_runtime.timed("理解前置", preunderstanding.understand_turn(
                 user_id, query_text, history_text, u_client, debug=True,
                 is_group=is_group, group_addressed=group_addressed,
-                images=images, display_text=display_text))
+                images=images, display_text=display_text, group_note=group_context))
         else:
             # debug=True 只是为了拿到**这次探测已经算出来的** entities（作品/作者/地点/动物）——
             # 不多调一次模型；生产路径的返回值仍是扩充后的检索 query。
@@ -1847,23 +1897,6 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
     # --- 🧠 长期记忆：**只有 V2**（2026-10-12 起 v1 整个删除）---
     # v1 的卡（user_memory/long_term/*.json）连同 memory_manager.py 一起清掉了；
     # 名字/城市/长期事实全从 V2 取（见 _user_name_for / _weather_city_for）。
-    # 群聊现场事实：在场成员 + 群内近况（轻量群记忆，只在本群注入）
-    group_context = ""
-    if is_group:
-        gm = group_memory.get_group(user_id)   # user_id 此时 = 群号
-        members = [n for n in (gm.get("members") or {}).values() if n]
-        names = "、".join(members[-12:]) or "（还没太熟的几个绿冻）"
-        # 带相对时间注入：群近况事件存了 t，以前注入时丢掉 → 上周的事被当"现在"。
-        # 和长期记忆 last_seen 是同一个坑（存了时间戳、注入时丢）。
-        events = []
-        for e in (gm.get("events") or [])[:3]:
-            txt = (e.get("text") or "").strip()
-            if not txt:
-                continue
-            gap = humanize_gap(time.time() - float(e.get("t") or 0)) if e.get("t") else ""
-            events.append(f"{txt}（{gap}前）" if gap else txt)
-        evtxt = "；".join(events) or "（刚进群，还没太熟）"
-        group_context = f"在场成员：{names}。群内近况：{evtxt}"
     weather_city = _weather_city_for(user_id)
     # v3 天气 owner=user 时，**这一句明确提到的地点优先于 V2 旧 location**
     # （如用户问“坡县几度”，probe 扩写成“新加坡…”，不能拿旧城市答）。
@@ -2196,6 +2229,7 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
         association_entities=ctx.get("association_entities"),
         association_use_ids=ctx.get("association_use_ids"),
         material_uses=ctx.get("material_uses"),
+        video_context=video_context,
         turn_understanding=None if u_ready else getattr(ctx.get("context"), "understanding", None),
         understanding_card=understanding_card,
         wiki_context=wiki_context,
@@ -2322,7 +2356,7 @@ async def handle_chat(user_id: str, user_msg: str, vision_desc: str = "",
 
     # 「太长」重说一遍已于 2026-11-05 删除（用户定：长度交给模型自己判断）。
     # 原因见 constants.CHAT_MAX_TOKENS 的注释：守卫会把明确要展开的回答整段丢弃重写，
-    # 真实聊天里变成"我要说了→其实什么都没说"；默认短回复由骨架 §06 定基调即可。
+    # 真实聊天里变成"我要说了→其实什么都没说"；长短由模型按聊天场景和语感提示词自己把握即可。
 
     # 最终草稿只检查一次，避免每次防复读重生成时都追加模型调用。
     if not (clock_question or history_question or reminder_req or song_request):

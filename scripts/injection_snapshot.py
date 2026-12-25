@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""抓一份「19 个注入块实际注出了什么」的快照（重构前/后逐字对比用）。
+"""抓一份「注入模板实际组装了什么」的快照（重构前/后逐字对比用）。
 
 为什么要它：把文案从 `core.py` 等 4 个 py 文件搬进 `persona/injection/` 时，
 **唯一的硬判据是「输出逐字不变」**。人眼对着两段中文找不出少了一个逗号，
@@ -113,7 +113,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--group", action="store_true",
-                    help="按群聊捕获（注入 00_scene 的群聊文案、group_context 等）")
+                    help="按群聊捕获（注入 01_scene 的群聊文案、group_context 等）")
     args = ap.parse_args()
     data = capture(group=args.group)
     p = Path(args.out)

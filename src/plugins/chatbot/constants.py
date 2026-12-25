@@ -21,6 +21,7 @@ DECISION_DIR = PERSONA_DIR / "decision"
 BLOCK_FILE = "block.json"                     # 每个注入块文件夹里那个约定文件名
 
 SYSTEM_PROMPT_FILE = PERSONA_DIR / "core" / "system_prompt.txt"                # 第 1 块·骨架
+VOICE_STYLE_PROMPT_FILE = PERSONA_DIR / "core" / "voice_style_prompt.txt"      # 第 1 块·语感补充（紧跟骨架）
 SCHEDULE_FILE = INJECTION_DIR / "02_schedule" / "schedule.json"                # 第 2 块 地面真值：她哪天几点播
 PREFERENCES_FILE = INJECTION_DIR / "04_preferences" / "preferences.json"
 PREFERENCE_VECTOR_FILE = INJECTION_DIR / "04_preferences" / "preference_vectors.json"
@@ -138,7 +139,7 @@ CHAT_MAX_TOKENS = 4096
 # 明确要展开的回答**整段丢弃重写**，真实聊天里表现为"我要说了→说完就没了"的虚空回复
 # （实际回复可能在输出上限处截断）。
 # 同时把 max_tokens 从 150 放到 400：150 物理上容不下一段完整的回答（约 100~150 汉字）。
-# 默认短回复仍由骨架 §06 "默认短回复" 定基调；这条只负责**不堵死**长回答的物理空间。
+# 长短由模型按聊天场景和语感提示词自己把握；这条只负责**不堵死**长回答的物理空间。
 #
 # 2026-11-13 再放到 4096：中转站 agnes 曾把整段"规划草稿"当正文吐出来，400 token
 # 被草稿吃光、正文被截断（实际回复可能在输出上限处截断）。官方端点
@@ -208,7 +209,7 @@ READ_WINDOW_MAX_SECONDS = 10.0
 SPLIT_REPLY_ENABLED = True     # 长回复拆成几句分开发送
 SPLIT_MIN_LEN = 10             # 回复短于该长度不拆（灰泽满短句多，阈值别太高）
 SPLIT_MERGE_MIN_CHARS = 8      # 拆分后比这短的分段并入下一段，防"哦？"这类微碎片单独成条；完整句(≥8字)保留分割
-SPLIT_MAX_PARTS = 4            # 最多拆成几条消息，超出并入最后一条（防刷屏）
+SPLIT_MAX_PARTS = 4            # 最多拆成几条消息；超出时按长度均匀合并（防 3 短 1 长）
 # 句间延迟按内容长度模拟打字（基础 + 每字，夹 MIN~MAX，±15% 抖动）
 # 用户反馈 0.6~2.6s 太快"像涌出"，调大到 ~1.8~5s 还原打字过程
 SPLIT_DELAY_BASE_MS = 1500

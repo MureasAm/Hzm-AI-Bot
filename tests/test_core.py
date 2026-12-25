@@ -86,6 +86,14 @@ class TestSplitReply:
         assert not any("\n" in p for p in parts)
         assert " " in parts[1] and "，" not in parts[1]
 
+    def test_overflow_parts_balanced_not_dumped_into_last(self):
+        # 超过 max_parts 时按长度均匀合并，不能 3 短 1 长
+        long_reply = "灰泽满今天特别想出去玩，但是作业还没写完。" * 6
+        parts = reply_style.split_reply(long_reply, min_len=0, max_parts=4)
+        assert len(parts) == 4
+        lens = [len(p) for p in parts]
+        assert max(lens) - min(lens) <= 10
+
 
 class TestEchoReply:
     """复读机防护：检测新回复是否复读最近自己说过的话。"""
@@ -1357,7 +1365,7 @@ class TestNameBudget:
 
 
 class TestSceneBlock:
-    """私聊/群聊场景（00_scene）：「现在在哪儿、对面是谁」只按 is_group 二选一。
+    """私聊/群聊场景（01_scene）：「现在在哪儿、对面是谁」只按 is_group 二选一。
 
     真值只有 NapCat 的 message_type（经 handle_chat 传 is_group）——
     别从文本、group_context 是否为空、to_me 推断。
@@ -1368,27 +1376,91 @@ class TestSceneBlock:
         monkeypatch.setattr(core, "load_schedule", lambda: {})
         return core.build_message_list("在吗", [], [], is_group=is_group)
 
-    def test_private_scene_lives_in_skeleton(self, monkeypatch):
+    def test_private_scene_not_injected(self, monkeypatch):
         msgs = self._msgs(monkeypatch, False)
         joined = "\n".join(m["content"] for m in msgs if m["role"] == "system")
-        # 私聊不再额外注入场景块；一对一场景就是骨架原句
-        assert "现在是群聊" not in joined
+        # 私聊不额外注入场景块；场景句已迁到语感提示词
+        assert "现在是 QQ 群聊" not in joined
         assert msgs[0]["content"] == core.SYSTEM_PROMPT
-        assert "正在 QQ 上与绿冻聊天" in msgs[0]["content"]
+        assert msgs[1]["content"] == core.VOICE_STYLE_PROMPT.strip()
+        assert "场景：在 QQ 上和熟人聊天" in msgs[1]["content"]
         assert "你是在直接与对方聊天" in msgs[0]["content"]
 
     def test_group_scene_only(self, monkeypatch):
         msgs = self._msgs(monkeypatch, True)
         joined = "\n".join(m["content"] for m in msgs if m["role"] == "system")
-        assert "现在是群聊" in joined
+        assert "现在是 QQ 群聊" in joined
         assert msgs[0]["content"].startswith(core.SYSTEM_PROMPT)
-        assert "现在是群聊" in msgs[0]["content"]
+        assert "现在是 QQ 群聊" in msgs[0]["content"]
+        assert msgs[1]["content"] == core.VOICE_STYLE_PROMPT.strip()
         assert "也可以顺着话题接一句" in joined, "没点名也可能接一句，文案不能写成“只有点名”"
 
-    def test_skeleton_keeps_one_on_one_scene(self):
-        """私聊场景移回骨架：一对一场景句保留在骨架里（2026-10-21 用户定）。"""
+    def test_group_and_private_scene_stay_distinct_after_slimming(self, monkeypatch):
+        monkeypatch.setattr(core.context_probe, "get_now_context", lambda city="": "【当前时间】测试")
+        monkeypatch.setattr(core, "load_schedule", lambda: {})
+        group_msgs = core.build_message_list(
+            "明天几点集合", [], [], is_group=True,
+            group_context="在场成员：甲、乙。群内近况：在商量周末聚餐",
+            understanding_card="人物与焦点：群友在约时间\n场景：QQ 群聊场景（多人在场），群友甲乙在互相约集合时间")
+        group_joined = "\n".join(m["content"] for m in group_msgs)
+        assert "现在是 QQ 群聊" in group_msgs[0]["content"]
+        group_block = next((m["content"] for m in group_msgs
+                            if m["content"].startswith("【群聊现场】")), "")
+        assert "在场成员：甲、乙" in group_block
+        assert "别当成同一个人" in group_block
+        assert "别默认在说灰泽满" in group_block
+        assert "有人直接问你正面回" in group_block
+        assert "没人直接问也可以顺着话题接一句" in group_block
+        assert "QQ 群聊场景（多人在场）" in group_joined
+
+        private_msgs = core.build_message_list(
+            "明天几点集合", [], [], is_group=False,
+            understanding_card="场景：QQ 私聊场景（一对一），只有当前用户和灰泽满")
+        private_joined = "\n".join(m["content"] for m in private_msgs)
+        assert "【群聊现场】" not in private_joined
+        assert "现在是 QQ 群聊" not in private_joined
+        assert "QQ 私聊场景（一对一）" in private_joined
+
+    def test_group_blocks_are_assembled_together_before_group_state(self, monkeypatch):
+        monkeypatch.setattr(core.context_probe, "get_now_context", lambda city="": "【当前时间】测试")
+        monkeypatch.setattr(core, "load_schedule", lambda: {})
+        msgs = core.build_message_list(
+            "甲：今天吃啥", [], [], is_group=True,
+            group_context="在场成员：甲、乙。群内近况：在商量吃饭",
+            group_thread_note="甲在问大家今天吃什么。",
+            group_address_note="甲说「今天吃啥」",
+            group_batch_note="本批 2 条",
+            understanding_card="场景：QQ 群聊场景（多人在场），甲在问吃饭",
+            state_dynamic="【当前状态】\n话题：吃饭\n【最近对话记录】\n甲：昨天吃了火锅")
+        contents = [m["content"] for m in msgs if m["role"] == "system"]
+        idx_group = next(i for i, c in enumerate(contents) if c.startswith("【群聊现场】"))
+        idx_thread = next(i for i, c in enumerate(contents) if c.startswith("【群聊对话线】"))
+        idx_addr = next(i for i, c in enumerate(contents) if c.startswith("【有人在跟你说话】"))
+        idx_batch = next(i for i, c in enumerate(contents) if c.startswith("【本批新消息】"))
+        idx_understanding = next(i for i, c in enumerate(contents) if c.startswith("【供灰泽满回复的对话理解】"))
+        idx_state = next(i for i, c in enumerate(contents) if c.startswith("【当前状态】"))
+        assert idx_group < idx_thread < idx_addr < idx_batch < idx_understanding < idx_state
+        assert (idx_thread, idx_addr, idx_batch, idx_understanding) == (
+            idx_group + 1, idx_group + 2, idx_group + 3, idx_group + 4)
+        assert idx_state == idx_understanding + 1
+        assert msgs[-1] == {"role": "user", "content": "甲：今天吃啥"}
+
+    def test_voice_style_follows_skeleton(self, monkeypatch):
+        """语感提示词：独立 system 消息，固定紧跟在骨架之后。"""
+        for is_group in (False, True):
+            msgs = self._msgs(monkeypatch, is_group)
+            assert [m["role"] for m in msgs[:2]] == ["system", "system"]
+            assert msgs[0]["content"].startswith(core.SYSTEM_PROMPT)
+            assert msgs[1]["content"] == core.VOICE_STYLE_PROMPT.strip()
+
+    def test_tail_has_short_reply_reminder(self, monkeypatch):
+        msgs = self._msgs(monkeypatch, False)
+        assert msgs[-1]["role"] == "user"
+        assert "【本轮提醒】回复保持短" in msgs[-2]["content"]
+
+    def test_skeleton_keeps_identity_anchors(self):
+        """身份锚点留在骨架；场景句已迁到语感提示词。"""
         text = core.SYSTEM_PROMPT
-        assert "正在 QQ 上与绿冻聊天" in text
         assert "你是在直接与对方聊天" in text
         assert "你就是灰泽满本人" in text
         assert "不是在撰写关于灰泽满的旁白" in text

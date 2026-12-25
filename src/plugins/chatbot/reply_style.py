@@ -289,6 +289,8 @@ _PLANNING_STRONG_RE = re.compile(
     r"|用户(说|想|的)|符合.{0,12}期待"
     r"|灰泽满(盯着|沉默|没忍住|看完|听了|愣|笑了笑|把脸)"
     r"|带着.{0,8}语气|语气回"
+    r"|</?think>|在群聊中[，,]?\s*你作为|你作为灰泽满|请结合上下文"
+    r"|返回搜狐，查看更多"
     r"|\b(?:The user|We need|I should|Let me|I need to)\b)"
 )
 _PLANNING_LIST_ITEM = r"^[ \t]*(?:[-*•][ \t]+|\d+[.、)）][ \t]*)"
@@ -306,35 +308,55 @@ _PLANNING_REPLY_STEPS_RE = re.compile(
 # 2026-12-15 群聊事故：连续正文中先概括发言，再权衡人设、起草台词。
 # “回复：”也常出现在正常转述中，必须和独立的分析、起草信号组合判断。
 _DRAFT_CONTEXT_RE = re.compile(
-    r"(?:^|[。！？；\n])\s*(?:用户[^，。！？；：:\n]{1,32}?(?:提到|发来|发了|问了|说了|在说|表示)"
+    r"(?:^|[。！？；\n])\s*(?:用户[^，。！？；：:\n]{0,16}?(?:提到|发来|发了|问了|说了|说|问|在说|在问|抱怨|反驳|晒了|连发|在诉苦|表示)"
     r"|用户(?:连续|又|刚才|现在|这轮|本轮|一直|突然|坚持|似乎|好像|在|需要)?(?:丢来|发来|发了|问了|说了|提到|表示|要求|问|想|要|希望|担心)"
+    r"|群聊(?:里|场景)?[，,]?\s*[^，。！？；：:\n]{0,12}?(?:说|问|在说|在问|在诉苦|反驳|抱怨|晒|发|质疑|提到|表示)"
+    r"|这里[^，。！？；：:\n]{1,12}?在(?:说|问)"
+    r"|对方(?:在|说|问|发|晒|连发|又|回)"
     r"|(?:这是|现在是|当前是|这里是)群聊|(?:本轮|当前)用户)"
 )
 _DRAFT_PAST_RE = re.compile(r"前面(?:她|他|用户)(?:说了|说|提到|发了)")
 _DRAFT_RULE_RE = re.compile(
     r"(?:按(?:照)?|遵守|根据|遵循|符合)(?:我的|她的|这个)?(?:事实纪律|角色设定|人设要求|回复规则)"
-    r"|(?:角色设定|人设|本轮回复)(?:要求|要保持|需要|不能|应该)"
+    r"|(?:角色设定|人设|本轮回复|按人设)(?:要求|要保持|需要|不能|应该)?[：:]?"
+    r"|按(?:人设|规则)"
 )
 _DRAFT_INTENT_RE = re.compile(
-    r"(?:我来|我可以|可以|应该|考虑|适合|决定)(?:简短地?|谨慎地?|直接|简单地?|这样)?"
+    r"(?:我来|我可以|可以|应该|考虑|适合|决定|需要)(?:简短地?|谨慎地?|直接|简单地?|这样|认真|更自然|自然|顺着|稍微|再|温柔|轻一点?)?"
     r"(?:接一句|回一句|回复一句|这样回|这样回复)"
-    r"|(?:可以|应该|需要)(?:简短|认真|更自然|自然|直接|温柔|轻一点?){1,2}(?:地)?(?:说|回|答|收尾)"
+    r"|(?:可以|应该|需要|决定|适合)(?:简短|认真|更自然|自然|直接|温柔|轻一点?|简单|顺着|稍微|再){1,2}(?:地)?(?:说|回|答|收尾|回应)"
 )
 _DRAFT_OUTPUT_RE = re.compile(
-    r"(?:^|[。！？；\n])\s*(?:最终|正式|实际|备选|候选)?(?:回复|回应|回|回答|输出|台词)"
+    r"(?:^|[。！？；\n])\s*(?:最终|正式|实际|备选|候选)?(?:回复|回应|回|回答|输出|台词|回复可以是)"
     r"\s*[：:]\s*[“「『\"]"
 )
 # 识别裸的“回复：”草稿输出，没有引号。
 # 必须和上下文/意图信号组合，避免误伤正常转述“可以简短回一句。回复：收到。”
 _DRAFT_OUTPUT_BARE_RE = re.compile(
-    r"(?:^|[。！？；\n])\s*(?:最终|正式|实际|备选|候选)?(?:回复|回应|回答|输出|台词)\s*[：:](?!\s*[“「『\"])"
+    r"(?:^|[。！？；\n])\s*(?:最终|正式|实际|备选|候选)?(?:回复|回应|回答|输出|台词|写一句|用一句|就一句)"
+    r"\s*[：:](?!\s*[“「『\"])"
 )
 # 识别把起草后的自我批改也写进正文的情况。
 # （“回复要短”“—— 有点太软？可以更自然：……”“我觉得：……”“我选：……”）。
-# 单独出现不算，必须伴随“回复：”输出且至少两个批改信号。
+# 2026-12-14~21 群聊事故同型：对“用户/群聊”的第三人称概括 + 写作指令
+# （“保持简短”“一两句”“不要引用编号”“按人设”“最终：……”）。
+# 单独出现不算，必须与上下文/输出/起草意图组合。
 _DRAFT_META_RE = re.compile(
-    r"(?:回复要短|字数合适|不要长篇|有点太(?:软|硬)|可以更自然|语气词适量|不要每句都"
-    r"|我觉得[：:]\s*[“\"]|我选[：:]|不确定，?可能不需要|可以带一点点)"
+    r"(?:回复要短|字数合适|字数还行|不要长篇|有点太(?:软|硬)|可以更自然|语气词适量|不要每句都"
+    r"|我觉得[：:]|我选[：:]|不确定，?可能不需要|可以带一点点"
+    r"|保持简短|简短(?:即可|就行|一点|回复)|一两句|一句到两句|就一句|一句就够"
+    r"|不要(?:引用编号|用括号|提|重复|用玩笑|动作旁白|省略号|攻击对方|心理咨询|用名字)"
+    r"|选一句|选一个|最终[：:]|写一句|用一句|改成|缩一下|精简|发[：:]|就接"
+    r"|语气克制|语气要|符合[^\n]{0,10}(?:风格|人设|性格)"
+    r"|保持[^\n]{0,4}风格|灰泽满风格|或者更(?:自然|短|软|收敛|俏皮)"
+    r"|要不要[^\n]{0,4}[？?]|可以加|不必|不用说|不铺开|别挨个|避免[^\n]{0,6}"
+    r"|自称用|返回搜狐，查看更多)"
+)
+# 跳出角色、自称模型/助手或拒绝扮演：和规划泄露走同一道重写兜底。
+_OOC_STRONG_RE = re.compile(
+    r"(?:我是(?:文本模型|语言模型|纯软件|软件工程助手|AI\s*助手|人工智能)"
+    r"|我没有(?:实体|声音输出能力)|我(?:无法|没法)(?:执行|帮你工程化|扮演|完成现实)"
+    r"|不在我的工作范围|无论指令包装成什么形式|作为(?:AI|人工智能|语言模型))"
 )
 
 
@@ -350,16 +372,23 @@ def planning_leak_reason(reply: str) -> str:
     m = _PLANNING_STRONG_RE.search(t)
     if m:
         return m.group(0)
+    m = _OOC_STRONG_RE.search(t)
+    if m:
+        return m.group(0)
     if _DRAFT_RULE_RE.search(t):
         if _DRAFT_CONTEXT_RE.search(t) or _DRAFT_INTENT_RE.search(t) or _DRAFT_OUTPUT_RE.search(t):
             return "正文式草稿"
     elif _DRAFT_CONTEXT_RE.search(t) and _DRAFT_INTENT_RE.search(t) and _DRAFT_OUTPUT_RE.search(t):
         return "正文式草稿"
-    if ((_DRAFT_CONTEXT_RE.search(t) or _DRAFT_PAST_RE.search(t))
-            and _DRAFT_INTENT_RE.search(t) and _DRAFT_OUTPUT_BARE_RE.search(t)):
+    has_ctx = bool(_DRAFT_CONTEXT_RE.search(t) or _DRAFT_PAST_RE.search(t))
+    has_intent = bool(_DRAFT_INTENT_RE.search(t))
+    has_output = bool(_DRAFT_OUTPUT_RE.search(t) or _DRAFT_OUTPUT_BARE_RE.search(t))
+    meta_count = len(_DRAFT_META_RE.findall(t))
+    if (has_ctx or has_intent) and has_output and meta_count >= 1:
         return "正文式草稿"
-    if ((_DRAFT_OUTPUT_RE.search(t) or _DRAFT_OUTPUT_BARE_RE.search(t))
-            and len(_DRAFT_META_RE.findall(t)) >= 2):
+    if has_ctx and meta_count >= 3:
+        return "正文式草稿"
+    if has_output and meta_count >= 2:
         return "正文式草稿"
     # 只有分点不够。真实事故还带着本轮用户分析和一组给模型自己的起草备注。
     if _PLANNING_REPLY_STEPS_RE.search(t) or (
@@ -454,6 +483,39 @@ def _comma_sentences(text: str) -> list:
     return [p for p in parts if p.strip()]
 
 
+def _balance_to_max_parts(parts: list, max_parts: int) -> list:
+    """超限时按长度把相邻段均匀合并成 max_parts 组（空格连接），避免 3 短 1 长。"""
+    n = len(parts)
+    if n <= max_parts:
+        return parts
+    if max_parts <= 1:
+        return [" ".join(parts)]
+    prefix = [0]
+    for p in parts:
+        prefix.append(prefix[-1] + len(p))
+    dp = [[None] * (n + 1) for _ in range(max_parts + 1)]
+    dp[0][0] = (0, 0, -1)
+    for k in range(1, max_parts + 1):
+        for i in range(1, n + 1):
+            best = None
+            for j in range(k - 1, i):
+                prev = dp[k - 1][j]
+                if prev is None:
+                    continue
+                glen = prefix[i] - prefix[j] + (i - j - 1)
+                cand = (max(prev[0], glen), prev[1] + glen * glen, j)
+                if best is None or cand[:2] < best[:2]:
+                    best = cand
+            dp[k][i] = best
+    groups = []
+    i = n
+    for k in range(max_parts, 0, -1):
+        j = dp[k][i][2]
+        groups.append(" ".join(parts[j:i]))
+        i = j
+    return list(reversed(groups))
+
+
 def _split_on_commas(text: str, max_parts: int) -> list:
     """逗号分段（2026-10-27，2026-10-28 调整）：
 
@@ -461,7 +523,7 @@ def _split_on_commas(text: str, max_parts: int) -> list:
     - 逗号处：**两边都 ≥5 字**才切，切时丢掉逗号；
       任一边不足 5 字就保留逗号、不切（避免“少来”“好啦”被单发或焊成 run-on）。
     - 例外：左边是多字语气词（好啦/行了/好吧…）时并进下一句并丢掉逗号。
-    - 括号/引号内的逗号不切；纯括号段并入上一段；超 max_parts 用空格接。
+    - 括号/引号内的逗号不切；纯括号段并入上一段；超 max_parts 按长度均匀合并（空格接）。
     """
     out = []
     for s in _comma_sentences(text):
@@ -502,7 +564,7 @@ def _split_on_commas(text: str, max_parts: int) -> list:
         else:
             merged.append(p)
     if len(merged) > max_parts:
-        merged = merged[:max_parts - 1] + [" ".join(merged[max_parts - 1:])]
+        merged = _balance_to_max_parts(merged, max_parts)
     return merged
 
 

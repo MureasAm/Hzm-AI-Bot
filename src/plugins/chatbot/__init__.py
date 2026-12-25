@@ -2,7 +2,7 @@
 
 模块结构：
 - constants.py  路径 / API / 阈值常量
-- injection.py  20 个注入块的加载与渲染（块定义在 persona/injection/<序号_块名>/block.json）
+- injection.py  V14 注入模板的加载与渲染（块定义在 persona/injection/<序号_块名>/block.json）
 - config.py     NoneBot 配置读取助手
 - context_probe.py  时间/农历/天气感知
 - persona.py    人格加载与语义行为匹配（trigger 向量缓存）
@@ -15,6 +15,7 @@
 """
 import asyncio
 import ast
+import json
 import mimetypes
 import re
 import time
@@ -31,6 +32,7 @@ from . import bili_bridge  # noqa: F401  导入即注册启动时的后台监听
 from . import weibo_bridge  # noqa: F401  导入即注册启动时的微博后台监听任务
 from . import reminders  # noqa: F401  导入即注册启动时的定时提醒轮询
 from . import chat_window
+from . import video_info
 
 chat = on_message(priority=10, block=True)
 
@@ -226,6 +228,89 @@ _QUOTE_SEG_WHAT = {
 #  识别范围内，于是正文为空、又没有图，整条消息就一声不响地没了）
 _UNKNOWN_SEG_HINT = dict(_QUOTE_SEG_WHAT, json="一张卡片（可能是分享/转发卡片）")
 
+# 分享卡片（B站视频、新闻、音乐、小程序…）在 OneBot 里是 json/ark 段
+_CARD_SEG_TYPES = ("json", "ark")
+# 卡片文案的上限：卡片只是指路，不把整段文案灌进上下文
+_CARD_TEXT_MAX = 80
+
+
+def _clean_card_field(value, limit: int = _CARD_TEXT_MAX) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.split())
+    return text[:limit] + "…" if len(text) > limit else text
+
+
+def _card_url(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    url = value.strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    elif not url.startswith(("http://", "https://")):
+        url = f"https://{url}" if re.match(r"[\w.-]+\.[A-Za-z]{2,}(?:/|$)", url) else ""
+    return url if url.startswith(("http://", "https://")) else ""
+
+
+def _card_summary(raw) -> str:
+    """把分享卡片的 ark JSON 还原成一句可读文本；认不出返回空串。
+
+    NapCat 把 B站视频、新闻、音乐、小程序这类分享统一给成 `json` 段，
+    `data.data` 是 QQ 客户端的 ark JSON——标题/描述/链接埋在 `meta` 下按卡片
+    类型分的键里（detail_1=小程序、news=新闻、music=音乐…）。各类型形状不一，
+    这里只认共同字段：title/desc + qqdocurl/jumpUrl/url。
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ""
+        try:
+            raw = json.loads(text, strict=False)
+        except Exception:
+            return ""
+    if not isinstance(raw, dict):
+        return ""
+
+    meta = raw.get("meta")
+    if isinstance(meta, dict):
+        for kind, body in meta.items():
+            if not isinstance(body, dict):
+                continue
+            title = _clean_card_field(body.get("title"))
+            desc = _clean_card_field(body.get("desc"))
+            url = next((u for key in ("qqdocurl", "jumpUrl", "url")
+                        if (u := _card_url(body.get(key)))), "")
+            if not (title or desc or url):
+                continue
+            if kind == "detail_1" and title:
+                # 小程序卡片：title 是平台名（哔哩哔哩），正文标题在 desc
+                content = f"{title}「{desc}」" if desc and desc != title else title
+            else:
+                content = " ".join(
+                    part for part in (f"「{title}」" if title else "",
+                                      desc if desc != title else "") if part
+                )
+            if url:
+                content = f"{content} 链接：{url}" if content else f"链接：{url}"
+            return content
+
+    prompt = _clean_card_field(raw.get("prompt"))
+    if prompt:
+        return prompt
+    return next((u for key in ("qqdocurl", "jumpUrl", "url")
+                 if (u := _card_url(raw.get(key)))), "")
+
+
+def _extract_card_text(segment) -> str:
+    """取卡片段（json/ark）的可读摘要；不是卡片或认不出返回空串。"""
+    if segment.type not in _CARD_SEG_TYPES:
+        return ""
+    data = segment.data if isinstance(segment.data, dict) else {}
+    raw = data.get("data") if "data" in data else data
+    return _card_summary(raw)
+
 
 def _audio_attachment_name(segment) -> str:
     """从文件段取音频文件名。"""
@@ -296,12 +381,14 @@ def _extract_quote_text(event, forward_detail: str = "") -> str:
         who = f"另一个绿冻{nick}" if nick else "另一个绿冻"
 
     # 引用的那条还带了什么（图片/表情/类型）——不然模型只知道文字部分
-    has_image, qface, whats = False, "", []
+    has_image, qface, whats, qcard = False, "", [], ""
     try:
         qface = _extract_face_text(reply.message)
         for seg in reply.message:
             if seg.type == "image":
                 has_image = True
+            elif seg.type in _CARD_SEG_TYPES and not qcard:
+                qcard = _extract_card_text(seg)
             what = _QUOTE_SEG_WHAT.get(seg.type)
             # 表情有名字就更精确（"表情「可怜」"比"一个表情"有用），别重复列两遍
             if seg.type == "face" and qface:
@@ -314,6 +401,8 @@ def _extract_quote_text(event, forward_detail: str = "") -> str:
     if not text:
         # 引用的不是文字（图/语音/转发卡片…）：没有正文可引，但**不能让引用整个丢失**。
         # 用"引的是什么类型"指路，她才知道该怎么接（曾静默丢弃 → 她只能反问"调成哪样啊"）。
+        if qcard:
+            return f"[引用{who}分享的卡片：{qcard}]"
         if not whats:
             return ""   # 引用了一条空消息（没有任何段），没什么可指路的
         # 引的是**转发卡片**时，forward_detail 是取回来的内容摘要——
@@ -354,6 +443,9 @@ def _flatten_forward_content(content) -> str:
                 out.append("[图片]")
             elif t == "face":
                 out.append("[表情]")
+            elif t in _CARD_SEG_TYPES:
+                card = _card_summary((s.get("data") or {}).get("data"))
+                out.append(f"[卡片：{card}]" if card else "[卡片]")
             elif t == "forward":
                 # ⚠️ 内层转发**必须留个痕迹**：旧实现什么都不加，于是"聊天记录里
                 # 还套着一条聊天记录"时，内层内容**整段静默消失**——
@@ -534,6 +626,8 @@ async def _handle_chat(bot: Bot, event: Event):
             parts.append(seg.data.get("text", ""))
         elif seg.type == "face" and (name := _extract_face_text((seg,))):
             parts.append(f"[表情：{name}]")
+        elif seg.type in _CARD_SEG_TYPES and (card := _extract_card_text(seg)):
+            parts.append(f"[对方分享了一张卡片：{card}]")
     user_msg = "".join(parts).strip()
     image_sources = _extract_image_sources(msg)
 
@@ -566,6 +660,10 @@ async def _handle_chat(bot: Bot, event: Event):
           f"引用={'有' if quote_text else '无'}, "
           f"转发={'有' if forward_text else '无'}, "
           f"@={'有' if at_self else '无'}")
+
+    # B站分享卡片/链接：趁读秒窗口在后台预取视频资料，回复前直接命中缓存
+    if video_info.find_video_url(user_msg):
+        spawn(video_info.prefetch(user_msg))
 
     # 读秒窗口（方案B）：攒批 + 静默后统一回复（含读图/归纳/分批发送）
     # target_id=会话标识（私聊=user_id，群聊=group_id），群聊按群攒批实现多人对话

@@ -3,7 +3,7 @@
 """注入 v3 的统一登记表。
 
 一个 kind 一份 KindSpec：主体、有效期、权威、policy、取数 adapter、渲染来源、预算、
-失败方向。**“什么时候注”只在这里定义**；build_frame / state_card / event_memory 只执行 policy。
+失败方向。登记模板语义与策略；实际组装条件及消息顺序以 core 为准。
 
 文案仍归 `persona/injection/<NN>/block.json`；这里只登记“这块是什么、归谁、何时可见”。
 """
@@ -41,13 +41,13 @@ class KindSpec:
         assert self.fail_mode in FAIL_MODES, f"{self.kind}: bad fail_mode {self.fail_mode}"
 
 
-# 顺序 = 现有注入顺序（缓存/语义顺序，别随便动）。tool/guard 不在 frame 里渲染。
+# 逻辑登记顺序，不等同于实际 messages；同一模板可以多处使用。
 FRAME_ORDER = (
-    "scene", "identity", "schedule", "state",
+    "identity", "scene", "schedule", "state",
     "interaction_preference", "name_budget", "request", "preference", "core_story",
-    "group", "group_thread", "group_address", "terms", "association",
-    "session", "events", "prev_session", "behaviors", "corpus", "commitment",
-    "history", "same_request", "batch", "query_hint",
+    "group", "group_thread", "group_address", "understanding", "terms", "association",
+    "session", "prev_session", "behaviors", "corpus", "commitment",
+    "events", "same_request", "batch", "query_hint", "history",
     "frame_now", "session_time_hint", "mood", "nickname_hint", "daily", "habit",
     "actions",
 )
@@ -108,7 +108,9 @@ REGISTRY: dict[str, KindSpec] = {s.kind: s for s in (
              "routing.classify_l3", "same_request/main", 80, "omit", ("same_request",)),
     KindSpec("batch", "批次归纳", "conversation", "turn", "generated", "context",
              "chat_window.summarize_batch", "batch/main", 120, "empty", ("batch",)),
-    KindSpec("query_hint", "短句语境", "conversation", "turn", "generated", "context",
+    KindSpec("understanding", "U 对话理解", "conversation", "turn", "generated", "context",
+             "preunderstanding.render_card", "query_hint/understanding", 0, "omit", ("query_hint",)),
+    KindSpec("query_hint", "旧短句语境", "conversation", "turn", "generated", "context",
              "session_memory.probe_session", "query_hint/short|emoji", 80, "omit", ("query_hint",)),
     KindSpec("frame_now", "日期/星期/直播状态", "world", "now", "api", "always",
              "context_probe.frame_now", "now/frame", 80, "omit", ("now",)),
@@ -154,7 +156,7 @@ def policy(kind: str) -> str:
 
 
 def frame_specs() -> list[KindSpec]:
-    """按现有注入顺序返回 frame 里出现的 kind（tool/guard 跳过）。"""
+    """按逻辑登记顺序返回 frame 的 kind（tool/guard 跳过）。"""
     return [spec(k) for k in FRAME_ORDER
             if spec(k).policy in {"always", "context", "conditional"}]
 
